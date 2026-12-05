@@ -204,8 +204,21 @@ def gui(address=None, self_test=False):
     root.title(APP_NAME)
     root.configure(bg=BG)
     # 96 dpi is the design size. macOS draws in points and scales by itself, so only text needs help there.
-    _scale = 1.0 if MAC else min(3.0, max(1.0, float(root.tk.call("tk", "scaling")) / (96 / 72)))
-    pt = (lambda n: round(n * 1.3)) if MAC else (lambda n: n)
+    dpi = 1.0 if MAC else min(3.0, max(1.0, float(root.tk.call("tk", "scaling")) / (96 / 72)))
+    screen_w, screen_h = root.winfo_screenwidth(), root.winfo_screenheight()
+
+    def room(w, h):
+        """How much of the design size (w x h at 96 dpi) fits on this screen, at most 1."""
+        return min(1.0, screen_w / (w * dpi), (screen_h - 90 * dpi) / (h * dpi))
+
+    beside, below = room(940, 810), room(540, 1450)       # controls beside the preview, or below it
+    stacked = below > beside + 0.05                       # narrow / portrait screens
+    shrink = max(0.6, below if stacked else beside)       # small screens get a smaller window, not a cut-off one
+    _scale = dpi * shrink
+
+    def pt(n):
+        return max(6, round(n * shrink * (1.3 if MAC else 1)))
+
     view, border = px(360), px(52)          # preview (1.5x the tag's 240 px at 96 dpi) and mount border
     size, side_w = view + 2 * border, px(352)
     base = tkfont.nametofont("TkDefaultFont")
@@ -222,7 +235,6 @@ def gui(address=None, self_test=False):
         root.iconphoto(True, state["icon"])
     except tk.TclError:
         pass
-    stacked = root.winfo_screenwidth() < size + side_w + px(80)     # narrow / portrait screens: controls below
     mod, mod_label = ("Command", "⌘") if MAC else ("Control", "Ctrl+")
 
     # ================= left: slide mount + adjustments =================
