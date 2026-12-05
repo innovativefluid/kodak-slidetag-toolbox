@@ -1,0 +1,191 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.13"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install
+        run: |
+          python -m pip install -r packaging/requirements.txt
+          python -m pip install --no-deps .
+      - name: Unit tests
+        run: python -m pytest -q
+      - name: Self-test with the window
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            sudo apt-get update -q && sudo apt-get install -y -q xvfb
+            xvfb-run -a -s "-screen 0 1400x1000x24" python -m slidetag --self-test
+          else
+            python -m slidetag --self-test
+          fi
+
+  build:
+    name: package (${{ matrix.os }})
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install
+        run: |
+          python -m pip install -r packaging/requirements.txt
+          python -m pip install --no-deps .
+          echo "APP_VERSION=$(python -c 'import slidetag; print(slidetag.__version__)')" >> "$GITHUB_ENV"
+      - name: Check the tag matches the version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: test "v$APP_VERSION" = "$GITHUB_REF_NAME"
+      - name: Build the app
+        run: |
+          python packaging/make_icons.py
+          python -m PyInstaller --noconfirm --distpath dist --workpath build packaging/slidetag.spec
+          mkdir -p out
+
+      - name: Test and pack (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q xvfb
+          xvfb-run -a -s "-screen 0 1400x1000x24" dist/SlideTagToolbox/slidetag-toolbox --self-test
+          tar -C dist -czf "out/SlideTagToolbox-$APP_VERSION-linux-x86_64.tar.gz" SlideTagToolbox
+
+      - name: Test and pack (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & dist\SlideTagToolbox\slidetag.exe --self-test
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Compress-Archive -Path dist\SlideTagToolbox -DestinationPath "out\SlideTagToolbox-$env:APP_VERSION-windows-x64-portable.zip"
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y; if ($LASTEXITCODE -ne 0) { exit 1 } }
+          & $iscc packaging\windows\installer.iss
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Test and pack (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          "dist/SlideTag Toolbox.app/Contents/MacOS/SlideTagToolbox" --self-test
+          mkdir dmg
+          cp -R "dist/SlideTag Toolbox.app" dmg/
+          ln -s /Applications dmg/Applications
+          for attempt in 1 2 3; do
+            hdiutil create -volname "SlideTag Toolbox" -srcfolder dmg -ov -format UDZO \
+              "out/SlideTagToolbox-$APP_VERSION-macos-$(uname -m).dmg" && break
+            sleep 5
+          done
+          ls out/*.dmg
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-${{ runner.os }}
+          path: out/*
+          if-no-files-found: error
+
+  flatpak:
+    name: package (Flatpak)
+    needs: build
+    runs-on: ubuntu-24.04
+    env:
+      APP_ID: io.github.innovativefluid.SlideTagToolbox
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: package-Linux
+          path: out
+      - name: Set up Flatpak
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q flatpak flatpak-builder xvfb
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y --noninteractive flathub org.freedesktop.Platform//25.08 org.freedesktop.Sdk//25.08
+      - name: Build the Flatpak
+        run: |
+          mkdir -p dist
+          tar -C dist -xzf out/SlideTagToolbox-*-linux-x86_64.tar.gz
+          VERSION=$(ls out/*.tar.gz | sed -E 's/.*SlideTagToolbox-(.*)-linux-x86_64.tar.gz/\1/')
+          flatpak-builder --user --force-clean --disable-rofiles-fuse --repo=repo build-dir "packaging/flatpak/$APP_ID.yml"
+          flatpak build-bundle repo "out/SlideTagToolbox-$VERSION-linux-x86_64.flatpak" "$APP_ID" \
+            --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo
+          rm out/*.tar.gz
+      - name: Test the Flatpak
+        run: |
+          flatpak install --user -y --noninteractive out/*.flatpak
+          xvfb-run -a -s "-screen 0 1400x1000x24" flatpak run "$APP_ID" --self-test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-Flatpak
+          path: out/*
+          if-no-files-found: error
+
+  release:
+    name: release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, flatpak]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: package-*
+          path: out
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd out
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          flags=""
+          case "$GITHUB_REF_NAME" in v0.*|*-*) flags="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" * --repo "$GITHUB_REPOSITORY" --title "SlideTag Toolbox ${GITHUB_REF_NAME#v}" \
+            --notes-file ../packaging/release-notes.md $flags

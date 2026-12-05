@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "slidetag-toolbox"
+dynamic = ["version"]
+description = "Send photos, QR codes and name tags to a KODAK SlideTag over Bluetooth - no phone app, no account"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = ["bleak>=0.22", "pillow>=10.1", "segno>=1.5"]
+
+[project.urls]
+Homepage = "https://github.com/innovativefluid/kodak-slidetag-toolbox"
+
+[project.scripts]
+slidetag = "slidetag.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "slidetag.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
