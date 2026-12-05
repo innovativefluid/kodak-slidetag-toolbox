@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=SlideTag Toolbox
+Comment=Send photos, QR codes and name tags to a KODAK SlideTag over Bluetooth
+Exec=slidetag-toolbox
+Icon=io.github.innovativefluid.SlideTagToolbox
+Terminal=false
+Categories=Graphics;Photography;Utility;
+StartupWMClass=Slidetag-toolbox
