@@ -50,7 +50,8 @@ Needs Python 3.10+ with Tk.
     ./install.sh           # Linux: per-user install with launcher entry (./uninstall.sh removes it)
 
 Tests: `pip install pytest && pytest`. Release builds are made by the GitHub workflow in
-`.github/workflows/build.yml` from the recipes in `packaging/`.
+`.github/workflows/build.yml` from the recipes in `packaging/`: set the version in
+`src/slidetag/__init__.py`, then run the workflow on `main` with **release** ticked (or push a `v…` tag).
 
 ## Notes
 
