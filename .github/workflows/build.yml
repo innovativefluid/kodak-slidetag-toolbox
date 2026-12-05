@@ -44,12 +44,18 @@ jobs:
         run: python -m pytest -q
       - name: Self-test with the window
         run: |
+          export SLIDETAG_SELFTEST_SHOT="window-$RUNNER_OS.png"
           if [ "$RUNNER_OS" = "Linux" ]; then
             sudo apt-get update -q && sudo apt-get install -y -q xvfb
             xvfb-run -a -s "-screen 0 1400x1000x24" python -m slidetag --self-test
           else
             python -m slidetag --self-test
           fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: window-${{ runner.os }}
+          path: window-*.png
+          if-no-files-found: warn
 
   build:
     name: package (${{ matrix.os }})

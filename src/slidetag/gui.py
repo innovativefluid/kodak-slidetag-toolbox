@@ -693,6 +693,23 @@ def gui(address=None, self_test=False):
             assert state["idx"] is not None, "name tag did not render"
             for way in ("album", "countdown", "calendar", "now"):
                 how.pick(way)
+            content.pick("photo")
+            root.update()
+            shot = os.environ.get("SLIDETAG_SELFTEST_SHOT")      # used by CI to look at the window
+            if shot:
+                try:
+                    from PIL import ImageGrab
+                    root.lift()
+                    root.attributes("-topmost", True)
+                    root.update()
+                    root.after(400)
+                    root.update()
+                    x, y = root.winfo_rootx(), root.winfo_rooty()
+                    grab = ImageGrab.grab()
+                    ratio = grab.width / root.winfo_screenwidth()
+                    grab.crop([round(v * ratio) for v in (x, y, x + root.winfo_width(), y + root.winfo_height())]).save(shot)
+                except Exception as e:
+                    print(f"screenshot skipped: {e!r}", file=sys.stderr)
             toggle_log()
             root.update()
             state["failure"] = ""
