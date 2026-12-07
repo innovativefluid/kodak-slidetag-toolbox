@@ -5,6 +5,19 @@ from Windows, macOS or Linux. No phone app, no account.
 
 ![SlideTag Toolbox](docs/screenshot.png)
 
+## Features
+
+- **Photos:** crop by dragging and zooming, brightness, contrast, saturation, three dither styles.
+- **Text and frames on photos:** text in a band or outlined; border, polaroid, rounded or circle frames.
+- **Made in the app:** QR codes, name tags, and text cards that double as to-do lists.
+- **Album:** see and fill the tag's 12 positions, several photos at once; shown in order, at random or as a slideshow.
+- **Countdown and calendar** over your picture, drawn by the tag itself.
+- **Drag and drop** photos onto the window.
+- **Exact preview:** what you see is what the tag shows, in its six colours.
+- **Command line** for everything, for scripts and automation.
+
+![What you can put on the tag](docs/examples.png)
+
 ## Download
 
 Get the latest build from [Releases](https://github.com/innovativefluid/kodak-slidetag-toolbox/releases).
@@ -37,9 +50,9 @@ The tag either steps through them when you press its button (in order or at rand
 **slideshow** that moves on at midnight every 1 to 30 days. Single positions or the whole album can be deleted.
 The tag can't report what it holds, so the app shows what it last saved there.
 
-| Album | Text card |
+| Album on the tag | Text card |
 | --- | --- |
-| ![Album](docs/album.png) | ![Text card](docs/text-card.png) |
+| ![Album view](docs/album.png) | ![Text card](docs/text-card.png) |
 
 ## Command line
 
@@ -71,8 +84,8 @@ Tests: `pip install pytest && pytest`. Release builds are made by the GitHub wor
 
 ## Notes
 
-- Early version, tested on a real tag on Linux. If something fails, please open an issue with the text
-  under **Details**.
+- Tested on a real tag on Linux. If something fails, please open an issue with the text under **Details**
+  at the bottom of the window.
 - Countdown and calendar are drawn by the tag itself over your picture, so the preview cannot show them.
 - On Linux the tag needs BlueZ. The Flatpak can read (not change) your home folder; photos outside it, such as on
   other drives, can't be opened there.
