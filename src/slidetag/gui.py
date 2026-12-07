@@ -7,16 +7,19 @@ works on the selected one.
 import asyncio
 import os
 import queue
+import subprocess
 import sys
 import tempfile
 import threading
 import tkinter as tk
+import webbrowser
 from datetime import date, timedelta
 from tkinter import filedialog
 from tkinter import font as tkfont
 
 from PIL import Image, ImageTk
 
+from . import __version__
 from .album import AlbumStore
 from .content import (COLOURS, FRAME_COLOURS, app_icon, demo_image, photo_box, photo_picture, render_card,
                       render_nametag, render_qr)
@@ -29,6 +32,8 @@ TEXT, MUTED, DIM = "#f1ebe0", "#a0978b", "#6a6259"
 ACCENT, ACCENT_HI, ON_ACCENT = "#f2a71b", "#ffc04a", "#1b1917"
 MOUNT, MOUNT_EDGE, INK, WINDOW = "#ece5d6", "#cfc5ae", "#7a705f", "#191715"
 GOOD, BAD = "#86c67f", "#ec7462"
+REPO_URL = "https://github.com/innovativefluid/kodak-slidetag-toolbox"
+SITE_URL = "https://innovativefluid.net"
 IMAGE_TYPES = ("jpg", "jpeg", "png", "webp", "avif", "gif", "bmp", "tif", "tiff")
 DESIGN_BESIDE = (1000, 975)       # window size at 96 dpi with the controls beside the preview
 DESIGN_BELOW = (560, 1700)       # ... and with the controls below it (narrow screens)
@@ -186,10 +191,27 @@ class Stack(tk.Frame):
         self.pages[key].tkraise()
 
 
+def _round_pts(x0, y0, x1, y1, r):
+    return [x0 + r, y0, x1 - r, y0, x1, y0, x1, y0 + r, x1, y1 - r, x1, y1, x1 - r, y1,
+            x0 + r, y1, x0, y1, x0, y1 - r, x0, y0 + r, x0, y0]
+
+
 def _rounded(canvas, x0, y0, x1, y1, r, **kw):
-    pts = [x0 + r, y0, x1 - r, y0, x1, y0, x1, y0 + r, x1, y1 - r, x1, y1, x1 - r, y1,
-           x0 + r, y1, x0, y1, x0, y1 - r, x0, y0 + r, x0, y0]
-    return canvas.create_polygon(pts, smooth=True, **kw)
+    return canvas.create_polygon(_round_pts(x0, y0, x1, y1, r), smooth=True, **kw)
+
+
+def open_link(url):
+    """Open a web page in the default browser."""
+    if sys.platform.startswith("linux") and getattr(sys, "frozen", False):
+        # the packaged app changes LD_LIBRARY_PATH for itself; the browser must not inherit that
+        env = dict(os.environ)
+        if "LD_LIBRARY_PATH_ORIG" in env:
+            env["LD_LIBRARY_PATH"] = env["LD_LIBRARY_PATH_ORIG"]
+        else:
+            env.pop("LD_LIBRARY_PATH", None)
+        subprocess.Popen(["xdg-open", url], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        webbrowser.open(url)
 
 
 def _platform_setup():
@@ -241,7 +263,7 @@ def gui(address=None, self_test=False, store_dir=None):
     state = {"img": None, "name": "", "rot": 0, "pan": (0.0, 0.0), "idx": None, "busy": False, "photo": None,
              "log": False, "pending": None, "drag": None, "failure": None, "dnd": False, "bound": None,
              "scratch": {"editor": None, "idx": None, "placed": True}, "plan": {}, "selected": 1, "thumbs": {},
-             "restoring": False, "cell_drag": None}
+             "restoring": False, "cell_drag": None, "shown": None, "relayout": None}
     for s in SLOTS:
         if store.get(s) is not None:
             state["plan"][s] = {"editor": None, "idx": store.get(s), "dirty": False, "name": ""}
@@ -329,24 +351,45 @@ def gui(address=None, self_test=False, store_dir=None):
 
     # ================= left: slide mount + tools =================
     left = tk.Frame(root, bg=BG)
-    left.grid(row=0, column=0, padx=(px(24), px(12)), pady=(px(24), px(12)), sticky="n")
+    left.grid(row=0, column=0, padx=(px(24), px(12)), pady=(px(24), px(12)), sticky="nw")
     mount = tk.Canvas(left, width=size, height=size, bg=BG, highlightthickness=0)
-    mount.pack()
-    _rounded(mount, px(4), px(6), size - px(2), size, px(30), fill="#100f0e")                       # shadow
-    _rounded(mount, px(2), px(2), size - px(4), size - px(4), px(30), fill=MOUNT, outline=MOUNT_EDGE)
-    mount.create_rectangle(border - px(3), border - px(3), border + view + px(3), border + view + px(3),
-                           fill=MOUNT_EDGE, outline="")
-    mount.create_rectangle(border, border, border + view, border + view, fill=WINDOW, outline="")
-    mount.create_rectangle(border, px(22), border + px(54), px(27), fill=ACCENT, outline="")
-    mount.create_text(border + px(64), px(25), text="S L I D E T A G", anchor="w", fill=INK, font=caps)
-    mount.create_text(size - border, px(25), text="240 × 240  ·  6 COLOURS", anchor="e", fill=INK, font=caps)
-    mount_note = mount.create_text(border, size - px(27), text="", anchor="w", fill=INK, font=caps)
-    mount_pos = mount.create_text(size - border, size - px(27), text="", anchor="e", fill=INK, font=caps)
-    picture = mount.create_image(border, border, anchor="nw")
-    hint1 = mount.create_text(size / 2, size / 2 - px(12), text="", fill=TEXT, font=bold, width=view - px(40),
-                              justify="center")
-    hint2 = mount.create_text(size / 2, size / 2 + px(4), text="", fill=MUTED, font=small, width=view - px(40),
-                              justify="center", anchor="n")
+    mount.pack(anchor="nw")
+    shapes = {"shadow": mount.create_polygon(0, 0, 0, 0, smooth=True, fill="#100f0e"),
+              "card": mount.create_polygon(0, 0, 0, 0, smooth=True, fill=MOUNT, outline=MOUNT_EDGE),
+              "edge": mount.create_rectangle(0, 0, 0, 0, fill=MOUNT_EDGE, outline=""),
+              "window": mount.create_rectangle(0, 0, 0, 0, fill=WINDOW, outline=""),
+              "accent": mount.create_rectangle(0, 0, 0, 0, fill=ACCENT, outline=""),
+              "brand": mount.create_text(0, 0, text="S L I D E T A G", anchor="w", fill=INK, font=caps),
+              "spec": mount.create_text(0, 0, text="240 × 240  ·  6 COLOURS", anchor="e", fill=INK, font=caps)}
+    mount_note = mount.create_text(0, 0, text="", anchor="w", fill=INK, font=caps)
+    mount_pos = mount.create_text(0, 0, text="", anchor="e", fill=INK, font=caps)
+    picture = mount.create_image(0, 0, anchor="nw")
+    hint1 = mount.create_text(0, 0, text="", fill=TEXT, font=bold, justify="center")
+    hint2 = mount.create_text(0, 0, text="", fill=MUTED, font=small, justify="center", anchor="n")
+
+    def layout_mount(sz):
+        """Draw the slide mount at sz pixels; the preview window inside keeps the same proportions."""
+        b = round(sz * 52 / 464)
+        v = sz - 2 * b
+        state["mount"], state["view"] = sz, v
+        mount.config(width=sz, height=sz)
+        mount.coords(shapes["shadow"], *_round_pts(px(4), px(6), sz - px(2), sz, px(30)))
+        mount.coords(shapes["card"], *_round_pts(px(2), px(2), sz - px(4), sz - px(4), px(30)))
+        mount.coords(shapes["edge"], b - px(3), b - px(3), b + v + px(3), b + v + px(3))
+        mount.coords(shapes["window"], b, b, b + v, b + v)
+        top, bottom = round(b * 0.48), sz - round(b * 0.52)
+        mount.coords(shapes["accent"], b, top - px(3), b + px(54), top + px(2))
+        mount.coords(shapes["brand"], b + px(64), top)
+        mount.coords(shapes["spec"], sz - b, top)
+        mount.coords(mount_note, b, bottom)
+        mount.coords(mount_pos, sz - b, bottom)
+        mount.coords(picture, b, b)
+        mount.coords(hint1, sz / 2, sz / 2 - px(12))
+        mount.coords(hint2, sz / 2, sz / 2 + px(4))
+        mount.itemconfig(hint1, width=v - px(40))
+        mount.itemconfig(hint2, width=v - px(40))
+
+    layout_mount(size)
     tools = tk.Frame(left, bg=BG)
     tools.pack(fill="x", pady=(px(14), 0))
 
@@ -355,7 +398,7 @@ def gui(address=None, self_test=False, store_dir=None):
     if stacked:
         side.grid(row=1, column=0, padx=px(24), pady=(0, px(12)), sticky="ew")
     else:
-        side.grid(row=0, column=1, padx=(px(12), px(24)), pady=(px(24), px(12)), sticky="n")
+        side.grid(row=0, column=1, padx=(px(12), px(24)), pady=(px(24), px(12)), sticky="new")
     tk.Frame(side, bg=BG, width=side_w, height=0).pack()
     tk.Label(side, text=APP_NAME, bg=BG, fg=TEXT, font=fonts["title"], anchor="w").pack(fill="x")
     tk.Label(side, text="Photos for your keychain, straight over Bluetooth.", bg=BG, fg=MUTED,
@@ -437,12 +480,15 @@ def gui(address=None, self_test=False, store_dir=None):
         return "idx", dither(render_nametag(name, tag_top.get().strip(), tag_line.get().strip(), tag_colour.value), "none")
 
     def show_picture(shown, fast=False):
-        state["photo"] = ImageTk.PhotoImage(shown.resize((view, view), Image.BILINEAR if fast else Image.NEAREST))
+        state["shown"] = (shown, fast)
+        v = state["view"]
+        state["photo"] = ImageTk.PhotoImage(shown.resize((v, v), Image.BILINEAR if fast else Image.NEAREST))
         mount.itemconfig(picture, image=state["photo"])
         mount.itemconfig(hint1, text="")
         mount.itemconfig(hint2, text="")
 
     def show_hint(title, detail):
+        state["shown"] = None
         mount.itemconfig(picture, image="")
         mount.itemconfig(hint1, text=title)
         mount.itemconfig(hint2, text=detail)
@@ -583,7 +629,7 @@ def gui(address=None, self_test=False, store_dir=None):
             return
         x, y, pan, moved = state["drag"]
         if moved or abs(e.x - x) + abs(e.y - y) > px(4):
-            ratio = view / 240
+            ratio = state["view"] / 240
             state["drag"] = (x, y, pan, True)
             state["pan"] = (pan[0] + (e.x - x) / ratio, pan[1] + (e.y - y) / ratio)
             adjusted()
@@ -1115,8 +1161,9 @@ def gui(address=None, self_test=False, store_dir=None):
 
     # ================= status bar =================
     foot = tk.Frame(root, bg=PANEL)
-    foot.grid(row=2, column=0, columnspan=1 if stacked else 2, sticky="ew")
-    root.columnconfigure(0, weight=1)
+    foot.grid(row=2, column=0, columnspan=1 if stacked else 2, sticky="sew")
+    root.columnconfigure(0 if stacked else 1, weight=1)
+    root.rowconfigure(0, weight=1)
     bar = tk.Canvas(foot, height=px(3), bg=LINE, highlightthickness=0)
     bar.pack(fill="x")
     fill = bar.create_rectangle(0, 0, 0, px(3), fill=ACCENT, outline="")
@@ -1132,12 +1179,27 @@ def gui(address=None, self_test=False, store_dir=None):
     details.pack(side="right")
     logbox = tk.Text(foot, height=7, bg=BG, fg=MUTED, font=small, relief="flat", highlightthickness=0,
                      padx=px(24), pady=px(8), wrap="word", state="disabled")
+    links = tk.Frame(foot, bg=PANEL)
+    links.pack(fill="x", padx=px(24), pady=(0, px(8)))
+    link_font = tkfont.Font(family=family, size=pt(9), underline=True)
+
+    def link(text, url, side_):
+        lab = tk.Label(links, text=text, bg=PANEL, fg=DIM, font=small, cursor="hand2")
+        lab.pack(side=side_)
+        lab.bind("<Enter>", lambda e: lab.config(fg=MUTED, font=link_font))
+        lab.bind("<Leave>", lambda e: lab.config(fg=DIM, font=small))
+        lab.bind("<ButtonRelease-1>", lambda e: open_link(url))
+        return lab
+
+    link("github.com/innovativefluid/kodak-slidetag-toolbox", REPO_URL, "left")
+    tk.Label(links, text=f"   v{__version__}", bg=PANEL, fg=DIM, font=small).pack(side="left")
+    link("innovativefluid.net", SITE_URL, "right")
 
     def toggle_log(_=None):
         state["log"] = not state["log"]
         details.config(text="Details ▾" if state["log"] else "Details ▸")
         if state["log"]:
-            logbox.pack(fill="x")
+            logbox.pack(fill="x", before=links)
         else:
             logbox.pack_forget()
 
@@ -1226,15 +1288,62 @@ def gui(address=None, self_test=False, store_dir=None):
     enable_drop()
     root.update_idletasks()                          # buttons may make the column wider than planned: fill it
     width = max(side_w, side.winfo_reqwidth())
-    cell = (width - 5 * gap) // 6
-    for c in cells.values():
-        c.config(width=cell, height=cell)
-    for lab in notes:
-        lab.config(wraplength=width)
-    cd_hint.config(wraplength=width)
-    draw_grid()
+    base_cell = cell = (width - 5 * gap) // 6
+
+    def set_cells(c, col_w):
+        nonlocal cell
+        if c != cell:
+            cell = c
+            for cv in cells.values():
+                cv.config(width=c, height=c)
+            draw_grid()
+        for lab in notes + [cd_hint]:
+            lab.config(wraplength=col_w)
+
+    cell = None
+    set_cells(base_cell, width)
     render()
-    root.resizable(False, False)
+
+    # ----- resizing: the preview grows first, then the position grid -----
+    root.update_idletasks()
+    natural = (root.winfo_reqwidth(), root.winfo_reqheight())
+    side_natural = (side.winfo_reqwidth(), side.winfo_reqheight())
+    smallest = round(size * 0.75)
+
+    def relayout():
+        state["relayout"] = None
+        W, H = root.winfo_width(), root.winfo_height()
+        if W < 100 or H < 100:
+            return
+        foot_h = foot.winfo_reqheight()
+        room_w = W - px(72) - side_natural[0]
+        room_h = H - foot_h - px(36) - px(14) - tools.winfo_reqheight()
+        sz = max(smallest, min(room_w, room_h))
+        if abs(sz - state["mount"]) >= 2:
+            layout_mount(sz)
+            if state["shown"]:
+                show_picture(*state["shown"])
+            else:
+                mount.itemconfig(picture, image="")
+        col_w = max(side_natural[0], W - px(72) - max(state["mount"], tools.winfo_reqwidth()))
+        spare_h = H - foot_h - px(36) - side_natural[1]
+        set_cells(max(base_cell, min((col_w - 5 * gap) // 6, base_cell + max(0, spare_h) // 2)), col_w)
+        status.config(wraplength=max(px(300), W - px(200)))
+
+    def on_configure(e):
+        if e.widget is root and not state.get("relayout"):
+            state["relayout"] = root.after(30, relayout)
+
+    if stacked:
+        root.resizable(False, False)
+    else:
+        shrink_by = size - smallest
+        root.minsize(natural[0] - shrink_by, max(natural[1] - shrink_by, side_natural[1] + foot.winfo_reqheight() + px(36)))
+        grow = round(size * 0.16)
+        w = min(natural[0] + grow, screen_w - round(40 * dpi))
+        h = min(natural[1] + max(0, left.winfo_reqheight() + grow - side_natural[1]), screen_h - round(90 * dpi))
+        root.geometry(f"{max(w, natural[0])}x{max(h, natural[1])}")      # opens a little larger than it has to be
+        root.bind("<Configure>", on_configure)
     root.after(80, poll)
 
     if self_test:
@@ -1306,6 +1415,12 @@ def gui(address=None, self_test=False, store_dir=None):
             remove_selected()
             how.pick("now")
             assert show_kind.value == "nametag" and state["bound"] is None, "loose picture not restored"
+            if not stacked:                             # a larger window gives a larger preview
+                before = state["mount"]
+                root.geometry(f"{root.winfo_width() + 300}x{root.winfo_height() + 200}")
+                root.update()
+                relayout()
+                assert state["mount"] > before, f"preview did not grow ({before} -> {state['mount']})"
             root.update()
             shot = os.environ.get("SLIDETAG_SELFTEST_SHOT")      # used by CI to look at the window
             if shot:

@@ -13,7 +13,7 @@ from Windows, macOS or Linux. No phone app, no account.
 - **Album and slideshow:** fill the tag's 12 positions, edit and reorder them; shown in order, at random or as a slideshow.
 - **Countdown and calendar** over your picture, drawn by the tag itself.
 - **Drag and drop** photos onto the window.
-- **Exact preview:** what you see is what the tag shows, in its six colours.
+- **Exact preview:** what you see is what the tag shows, in its six colours. Resize the window for a bigger one.
 - **Command line** for everything, for scripts and automation.
 
 ![What you can put on the tag](docs/examples.png)
