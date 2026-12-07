@@ -10,7 +10,7 @@ from Windows, macOS or Linux. No phone app, no account.
 - **Photos:** crop by dragging and zooming, brightness, contrast, saturation, three dither styles.
 - **Text and frames on photos:** text in a band or outlined; border, polaroid, rounded or circle frames.
 - **Made in the app:** QR codes, name tags, and text cards that double as to-do lists.
-- **Album:** see and fill the tag's 12 positions, several photos at once; shown in order, at random or as a slideshow.
+- **Album and slideshow:** fill the tag's 12 positions, edit and reorder them; shown in order, at random or as a slideshow.
 - **Countdown and calendar** over your picture, drawn by the tag itself.
 - **Drag and drop** photos onto the window.
 - **Exact preview:** what you see is what the tag shows, in its six colours.
@@ -33,26 +33,24 @@ app and choose **Open** the first time. Linux Flatpak: `flatpak install --user S
 
 ## Use
 
-**Create a picture**
-
 1. **Show** a photo, a QR code, a name tag or a text card. Drop a photo onto the window to open it.
 2. **Edit** a photo: drag to move, scroll or Zoom to crop, set brightness, contrast and saturation,
    add **text** (dark or light band, or outlined letters) and a **frame** (border, polaroid, rounded, circle).
-3. **Send as**: now, to one of the 12 album positions, as a countdown to a day, or with the calendar.
+3. **Send as**: now, album, slideshow, a countdown to a day, or with the calendar.
 4. Press the button on the tag to wake it, then send.
 
 A text card turns lines starting with `- ` into bullets and `[ ]` / `[x]` into check boxes, so it also works as a to-do list.
 
-**Album on the tag**
+**Album and slideshow.** Choosing either shows the tag's 12 positions. The picture you were making goes into
+the first free one; add or drop more photos to fill the rest. Click a position to edit its picture with all
+the tools above, and drag positions (or use ◀ ▶) to change the order. The album steps through the pictures
+when you press the tag's button, in order or at random; the slideshow moves on at midnight every 1 to 30 days.
+Sending uploads only what changed and deletes positions you removed. The tag can't report what it holds, so the
+app remembers what it last saved there.
 
-Add or drop several photos at once, or place the picture you made in Create, then send them all together.
-The tag either steps through them when you press its button (in order or at random) or runs them as a
-**slideshow** that moves on at midnight every 1 to 30 days. Single positions or the whole album can be deleted.
-The tag can't report what it holds, so the app shows what it last saved there.
-
-| Album on the tag | Text card |
+| Album | Text card |
 | --- | --- |
-| ![Album view](docs/album.png) | ![Text card](docs/text-card.png) |
+| ![Album](docs/album.png) | ![Text card](docs/text-card.png) |
 
 ## Command line
 

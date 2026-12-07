@@ -1,7 +1,8 @@
 """SlideTag Toolbox window.
 
-Left: a slide mount showing exactly what the tag will show, with photo tools (adjust, text, frame) or the
-selected album position's actions under it. Right: Create a picture, or manage the album on the tag.
+Left: a slide mount showing exactly what the tag will show, with photo tools (adjust, text, frame) under it.
+Right: what to show and how to send it. For an album or slideshow, the 12 positions appear there and the editor
+works on the selected one.
 """
 import asyncio
 import os
@@ -29,8 +30,8 @@ ACCENT, ACCENT_HI, ON_ACCENT = "#f2a71b", "#ffc04a", "#1b1917"
 MOUNT, MOUNT_EDGE, INK, WINDOW = "#ece5d6", "#cfc5ae", "#7a705f", "#191715"
 GOOD, BAD = "#86c67f", "#ec7462"
 IMAGE_TYPES = ("jpg", "jpeg", "png", "webp", "avif", "gif", "bmp", "tif", "tiff")
-DESIGN_BESIDE = (930, 920)       # window size at 96 dpi with the controls beside the preview
-DESIGN_BELOW = (560, 1640)       # ... and with the controls below it (narrow screens)
+DESIGN_BESIDE = (1000, 975)       # window size at 96 dpi with the controls beside the preview
+DESIGN_BELOW = (560, 1700)       # ... and with the controls below it (narrow screens)
 
 _scale = 1.0                     # UI scale for high-DPI screens, set once the window exists
 
@@ -234,9 +235,16 @@ def gui(address=None, self_test=False, store_dir=None):
     if self_test and store_dir is None:
         store_dir = tempfile.mkdtemp(prefix="slidetag-selftest-")
     store = AlbumStore(store_dir)
-    state = {"img": None, "name": "", "rot": 0, "pan": (0.0, 0.0), "idx": None, "create_idx": None, "busy": False,
-             "photo": None, "log": False, "pending": None, "drag": None, "failure": None, "view": "create",
-             "staged": {}, "selected": 1, "thumbs": {}, "dnd": False}
+    # The editor always works on one picture: the loose one ("scratch", for Now / Countdown / Calendar) or, when
+    # sending an album or slideshow, the one in the selected position of the plan. The plan holds up to 12 items:
+    # {"editor": settings or None (only the pixels are known), "idx": colour codes or None, "dirty": not on the tag yet}
+    state = {"img": None, "name": "", "rot": 0, "pan": (0.0, 0.0), "idx": None, "busy": False, "photo": None,
+             "log": False, "pending": None, "drag": None, "failure": None, "dnd": False, "bound": None,
+             "scratch": {"editor": None, "idx": None, "placed": True}, "plan": {}, "selected": 1, "thumbs": {},
+             "restoring": False, "cell_drag": None}
+    for s in SLOTS:
+        if store.get(s) is not None:
+            state["plan"][s] = {"editor": None, "idx": store.get(s), "dirty": False, "name": ""}
 
     try:                                               # drag and drop needs the tkdnd mix-in on the root window
         from tkinterdnd2 import TkinterDnD
@@ -285,9 +293,13 @@ def gui(address=None, self_test=False, store_dir=None):
     def heading(parent, text, pady=(14, 6)):
         tk.Label(parent, text=text, bg=BG, fg=MUTED, font=caps, anchor="w").pack(fill="x", pady=(px(pady[0]), px(pady[1])))
 
+    notes = []
+
     def note(parent, text, pady=(8, 0), width=None):
         lab = tk.Label(parent, text=text, bg=BG, fg=MUTED, font=small, anchor="w", justify="left",
                        wraplength=width or side_w)
+        if parent is not tools:
+            notes.append(lab)
         lab.pack(fill="x", pady=(px(pady[0]), px(pady[1])))
         return lab
 
@@ -335,7 +347,7 @@ def gui(address=None, self_test=False, store_dir=None):
                               justify="center")
     hint2 = mount.create_text(size / 2, size / 2 + px(4), text="", fill=MUTED, font=small, width=view - px(40),
                               justify="center", anchor="n")
-    tools = Stack(left)
+    tools = tk.Frame(left, bg=BG)
     tools.pack(fill="x", pady=(px(14), 0))
 
     # ================= right: content, sending =================
@@ -348,6 +360,47 @@ def gui(address=None, self_test=False, store_dir=None):
     tk.Label(side, text=APP_NAME, bg=BG, fg=TEXT, font=fonts["title"], anchor="w").pack(fill="x")
     tk.Label(side, text="Photos for your keychain, straight over Bluetooth.", bg=BG, fg=MUTED,
              font=small, anchor="w").pack(fill="x")
+
+    # ================= the editor's settings, saved per picture =================
+    def blank():
+        return {"kind": "photo", "img": None, "name": "", "rot": 0, "pan": (0.0, 0.0), "zoom": 100, "bright": 0,
+                "contr": 0, "satur": 0, "fit": "cover", "style": "fs", "text": "", "text_pos": "bottom",
+                "text_style": "dark", "frame": "none", "frame_colour": "white", "qr": "", "caption": "",
+                "tag_name": "", "tag_top": "HELLO, MY NAME IS", "tag_line": "", "tag_colour": "red",
+                "card_title": "", "card_body": "", "card_colour": "blue"}
+
+    def capture():
+        return {"kind": show_kind.value, "img": state["img"], "name": state["name"], "rot": state["rot"],
+                "pan": state["pan"], "zoom": zoom.value, "bright": bright.value, "contr": contr.value,
+                "satur": satur.value, "fit": fit.value, "style": style.value, "text": photo_text.get(),
+                "text_pos": text_pos.value, "text_style": text_style.value, "frame": frame.value,
+                "frame_colour": frame_colour.value, "qr": qr_text.get(), "caption": qr_caption.get(),
+                "tag_name": tag_name.get(), "tag_top": tag_top.get(), "tag_line": tag_line.get(),
+                "tag_colour": tag_colour.value, "card_title": card_title.get(), "card_body": card_body(),
+                "card_colour": card_colour.value}
+
+    def restore(snap):
+        """Load settings into the editor without anything being sent or marked as changed."""
+        snap = snap or blank()
+        state["restoring"] = True
+        try:
+            state["img"], state["name"], state["rot"], state["pan"] = snap["img"], snap["name"], snap["rot"], snap["pan"]
+            for slider, key in ((zoom, "zoom"), (bright, "bright"), (contr, "contr"), (satur, "satur")):
+                slider.set(snap[key], notify=False)
+            for choice, key in ((show_kind, "kind"), (fit, "fit"), (style, "style"), (text_pos, "text_pos"),
+                                (text_style, "text_style"), (frame, "frame"), (frame_colour, "frame_colour"),
+                                (tag_colour, "tag_colour"), (card_colour, "card_colour")):
+                choice.set(snap[key])
+            for var, key in ((photo_text, "text"), (qr_text, "qr"), (qr_caption, "caption"), (tag_name, "tag_name"),
+                             (tag_top, "tag_top"), (tag_line, "tag_line"), (card_title, "card_title")):
+                var.set(snap[key])
+            card_text.delete("1.0", "end")
+            card_text.insert("1.0", snap["card_body"])
+            card_text.edit_modified(False)
+            pages.show(snap["kind"])
+        finally:
+            state["restoring"] = False
+        render()
 
     # ================= drawing the preview =================
     def edits():
@@ -394,37 +447,82 @@ def gui(address=None, self_test=False, store_dir=None):
         mount.itemconfig(hint1, text=title)
         mount.itemconfig(hint2, text=detail)
 
+    def label_for(snap):
+        if not snap:
+            return ""
+        return {"photo": snap["name"] or "photo", "qr": "QR code", "nametag": "name tag",
+                "card": "text card"}[snap["kind"]]
+
     def render(fast=False):
+        if state["restoring"]:
+            return
         if state["pending"]:
             root.after_cancel(state["pending"])
             state["pending"] = None
-        if state["view"] == "album":
-            return render_album()
         try:
             kind, pic = compose(fast)
         except ValueError as e:
             kind, pic = None, ("Can't draw that", str(e))
-        if kind is None:
-            state["idx"] = None
-            show_hint(*pic)
-        elif kind == "rgb":                            # cheap look while dragging; exact colours follow
+        if kind == "rgb":                              # cheap look while dragging; exact colours follow
             show_picture(pic, fast=True)
             state["pending"] = root.after(160, render)
+            refresh()
+            return
+        idx = pic if kind == "idx" else None
+        state["idx"] = idx
+        snap = capture()
+        s = state["bound"]
+        if s is None:                                  # the loose picture
+            scratch = state["scratch"]
+            if idx is not None and (scratch["idx"] is None or bytes(scratch["idx"]) != bytes(idx)):
+                scratch["placed"] = False
+            scratch.update(editor=snap, idx=idx)
+        else:                                          # a picture in the plan
+            item = state["plan"].get(s)
+            if idx is not None:
+                if item is None or item["idx"] is None or bytes(item["idx"]) != bytes(idx):
+                    item = state["plan"][s] = {"editor": snap, "idx": idx, "dirty": True, "name": label_for(snap)}
+                else:
+                    item.update(editor=snap, name=label_for(snap))
+            elif item is not None and item["editor"] is not None:
+                item.update(editor=snap, idx=None, dirty=True)     # emptied for now; its settings are kept
+            draw_cell(s)
+        if idx is not None:
+            show_picture(preview(idx))
+        elif s is not None and state["plan"].get(s) and state["plan"][s]["idx"] is not None:
+            show_picture(preview(state["plan"][s]["idx"]))          # only the pixels are known
         else:
-            state["idx"] = pic
-            show_picture(preview(pic))
-        state["create_idx"] = state["idx"]
-        label = {"photo": state["name"] or "NO PHOTO", "qr": "QR CODE", "nametag": "NAME TAG",
-                 "card": "TEXT CARD"}[show_kind.value]
-        mount.itemconfig(mount_note, text=(label if len(label) <= 32 else label[:29] + "…").upper())
-        how_changed(redraw=False)
+            show_hint(*pic)
+        update_labels()
         refresh()
+
+    def update_labels():
+        s = state["bound"]
+        if s is None:
+            note_text = {"photo": state["name"] or "NO PHOTO", "qr": "QR CODE", "nametag": "NAME TAG",
+                         "card": "TEXT CARD"}[show_kind.value]
+            pos_text = {"now": "SHOW NOW", "countdown": "COUNTDOWN", "calendar": "CALENDAR"}.get(how.value, "")
+        else:
+            item = state["plan"].get(s)
+            has = item is not None and item["idx"] is not None
+            note_text = (item["name"] if has and item["name"] else "") or ("ON THE TAG" if has else "EMPTY")
+            pos_text = f"POSITION {s:02d}" + (" · NEW" if has and item["dirty"] else "")
+        note_text = note_text.upper()
+        mount.itemconfig(mount_note, text=note_text if len(note_text) <= 30 else note_text[:27] + "…")
+        mount.itemconfig(mount_pos, text=pos_text)
 
     def later(ms=250):
         """Redraw once typing pauses."""
+        if state["restoring"]:
+            return
         if state["pending"]:
             root.after_cancel(state["pending"])
         state["pending"] = root.after(ms, render)
+
+    def flush():
+        """Finish a pending redraw so the current picture is saved where it belongs."""
+        if state["pending"]:
+            render()
 
     def photo_area():
         return photo_box(frame.value)[2:]
@@ -441,8 +539,6 @@ def gui(address=None, self_test=False, store_dir=None):
     def set_photo(img, name):
         state["img"], state["name"], state["rot"] = img, name, 0
         reset(redraw=False)
-        if state["view"] != "create":
-            view_switch.pick("create")
         if show_kind.value != "photo":
             show_kind.pick("photo")
         else:
@@ -459,8 +555,6 @@ def gui(address=None, self_test=False, store_dir=None):
     def open_photo(*_):
         if state["busy"]:
             return
-        if state["view"] == "album":
-            return add_photos_dialog()
         path = filedialog.askopenfilename(title="Choose a photo", filetypes=[("Images", image_patterns()),
                                                                               ("All files", "*")])
         if path:
@@ -479,8 +573,7 @@ def gui(address=None, self_test=False, store_dir=None):
             render()
 
     def editable():
-        return (state["view"] == "create" and show_kind.value == "photo" and state["img"] is not None
-                and not state["busy"])
+        return show_kind.value == "photo" and state["img"] is not None and not state["busy"]
 
     def press(e):
         state["drag"] = (e.x, e.y, state["pan"], False)
@@ -498,24 +591,19 @@ def gui(address=None, self_test=False, store_dir=None):
     def release(e):
         moved = state["drag"] and state["drag"][3]
         state["drag"] = None
-        if moved or state["busy"]:
-            return
-        if state["view"] == "create" and show_kind.value == "photo" and state["img"] is None:
+        if not moved and not state["busy"] and show_kind.value == "photo" and state["img"] is None:
             open_photo()
-        elif state["view"] == "album" and current_album_picture() is None:
-            add_photos_dialog()
 
     def wheel(e):
         if editable():
             up = e.num == 4 or getattr(e, "delta", 0) > 0
             zoom.set(zoom.value + (15 if up else -15))
 
-    # ================= left tools: photo (adjust / text / frame) =================
-    p = tools.page("create")
-    tab = Choice(p, [("Adjust", "adjust"), ("Text", "text"), ("Frame", "frame")], lambda: tabs.show(tab.value),
+    # ================= left tools: adjust / text / frame =================
+    tab = Choice(tools, [("Adjust", "adjust"), ("Text", "text"), ("Frame", "frame")], lambda: tabs.show(tab.value),
                  pady=7)
     tab.pack(fill="x")
-    tabs = Stack(p)
+    tabs = Stack(tools)
     tabs.pack(fill="x", pady=(px(12), 0))
 
     t = tabs.page("adjust")
@@ -555,49 +643,16 @@ def gui(address=None, self_test=False, store_dir=None):
     frame_colour.pack(fill="x")
     tabs.show("adjust")
 
-    # ================= left tools: album position actions =================
-    p = tools.page("album")
-    slot_title = tk.Label(p, text="", bg=BG, fg=TEXT, font=bold, anchor="w")
-    slot_title.pack(fill="x")
-    slot_state = note(p, "", pady=(2, 0), width=size)
-    r1, r2 = columns(p, 1, 1, pady=(12, 0))
-    b_add = Button(r1, "Add photos…", lambda: add_photos_dialog())
-    b_add.pack(fill="x")
-    b_use = Button(r2, "Use picture from Create", lambda: use_current())
-    b_use.pack(fill="x")
-    r1, r2 = columns(p, 1, 1, pady=(4, 0))
-    b_unstage = Button(r1, "Remove from list", lambda: unstage())
-    b_unstage.pack(fill="x")
-    b_delete = Button(r2, "Delete from tag…", lambda: delete_slot())
-    b_delete.pack(fill="x")
-    note(p, "New photos fill the album from the selected position on. Drop photos anywhere on the window to add them.",
-         pady=(10, 0), width=size)
-
-    # ================= right: Create / Album =================
-    def view_changed():
-        state["view"] = view_switch.value
-        views.show(state["view"])
-        tools.show(state["view"])
-        render()
-
-    heading(side, "WORK ON")
-    view_switch = Choice(side, [("Create a picture", "create"), ("Album on the tag", "album")], view_changed)
-    view_switch.pack(fill="x")
-    views = Stack(side)
-    views.pack(fill="x")
-
-    # ----- create: what to show -----
-    cv = views.page("create")
-
+    # ================= right: what to show =================
     def content_changed():
         pages.show(show_kind.value)
         render()
 
-    heading(cv, "SHOW")
-    show_kind = Choice(cv, [("Photo", "photo"), ("QR code", "qr"), ("Name tag", "nametag"), ("Text card", "card")],
+    heading(side, "SHOW")
+    show_kind = Choice(side, [("Photo", "photo"), ("QR code", "qr"), ("Name tag", "nametag"), ("Text card", "card")],
                        content_changed, padx=0)
     show_kind.pack(fill="x")
-    pages = Stack(cv)
+    pages = Stack(side)
     pages.pack(fill="x", pady=(px(10), 0))
 
     pg = pages.page("photo")
@@ -648,14 +703,19 @@ def gui(address=None, self_test=False, store_dir=None):
     card_colour.set("blue")
     card_colour.pack(fill="x")
 
-    # ----- create: how to send -----
-    def how_changed(redraw=True):
-        ways.show(how.value)
-        b_send.config(text={"now": "Show on tag", "album": f"Save to position {slot.value}",
-                            "countdown": "Start countdown", "calendar": "Show calendar"}[how.value])
-        if state["view"] == "create":
-            mount.itemconfig(mount_pos, text={"now": "SHOW NOW", "album": f"POSITION {slot.value:02d}",
-                                              "countdown": "COUNTDOWN", "calendar": "CALENDAR"}[how.value])
+    # ================= right: how to send =================
+    SET_MODES = ("album", "slideshow")
+
+    def how_changed():
+        way = how.value
+        ways.show("set" if way in SET_MODES else way)
+        if way in SET_MODES:
+            set_opts.show(way)
+            bind_slot(state["selected"], place_scratch=True)
+        else:
+            bind_scratch()
+        update_labels()
+        refresh()
 
     def target_day():
         try:
@@ -673,17 +733,13 @@ def gui(address=None, self_test=False, store_dir=None):
             n = (day - date.today()).days
             cd_hint.config(text=f"{day:%A, %d %B %Y}: {n} day{'s' if n != 1 else ''} to go.", fg=MUTED)
 
-    heading(cv, "SEND AS")
-    how = Choice(cv, [("Now", "now"), ("Album", "album"), ("Countdown", "countdown"), ("Calendar", "calendar")],
-                 how_changed, padx=0)
+    heading(side, "SEND AS")
+    how = Choice(side, [("Now", "now"), ("Album", "album"), ("Slideshow", "slideshow"), ("Countdown", "countdown"),
+                        ("Calendar", "calendar")], how_changed, padx=0)
     how.pack(fill="x")
-    ways = Stack(cv)
+    ways = Stack(side)
     ways.pack(fill="x", pady=(px(10), 0))
     note(ways.page("now"), "Shows it straight away. It is not kept in the tag's album.", pady=(0, 0))
-    w = ways.page("album")
-    slot = Choice(w, [(str(i), i) for i in SLOTS], how_changed, columns=6, padx=0, pady=8)
-    slot.pack(fill="x")
-    note(w, "Keeps it in one of the tag's 12 album positions.", pady=(6, 0))
     w = ways.page("countdown")
     c1, c2 = columns(w, 2, 3)
     cd_date, _ = entry(c1, "DAY")
@@ -699,54 +755,55 @@ def gui(address=None, self_test=False, store_dir=None):
     cal_style.pack(fill="x")
     note(w, "The tag draws today's date over your picture.")
 
-    # ----- album view -----
-    av = views.page("album")
-    heading(av, "ALBUM POSITIONS")
-    grid = tk.Frame(av, bg=BG)
+    # ----- album and slideshow: the 12 positions -----
+    w = ways.page("set")
+    grid = tk.Frame(w, bg=BG)
     grid.pack(fill="x")
     gap = px(4)
-    cell = (side_w - 3 * gap) // 4
+    cell = (side_w - 5 * gap) // 6               # resized to the column's real width once it is laid out
     cells = {}
     for i, s in enumerate(SLOTS):
-        cv_ = tk.Canvas(grid, width=cell, height=cell, bg=RAISED, highlightthickness=0, cursor="hand2")
-        cv_.grid(row=i // 4, column=i % 4, padx=(0 if i % 4 == 0 else gap, 0), pady=(0, gap))
-        cv_.bind("<ButtonRelease-1>", lambda e, s=s: select_slot(s))
-        cells[s] = cv_
-    note(av, "What this app last saved there. NEW: not sent yet.", pady=(2, 0))
-
-    def play_changed():
-        plays.show(play.value)
-        refresh()
-
-    heading(av, "THE TAG SHOWS THEM")
-    play = Choice(av, [("In order", "order"), ("Random", "random"), ("Slideshow", "slideshow")], play_changed)
-    play.pack(fill="x")
-    plays = Stack(av)
-    plays.pack(fill="x", pady=(px(8), 0))
-    note(plays.page("order"), "Each press of the tag's button shows the next picture.", pady=(0, 0))
-    note(plays.page("random"), "Each press of the tag's button shows a random picture.", pady=(0, 0))
-    w = plays.page("slideshow")
-    days = Choice(w, [(f"{d}", d) for d in (1, 2, 3, 5, 7, 14, 30)], lambda: days_note.config(
-        text=f"Moves on to the next picture at midnight every {'day' if days.value == 1 else f'{days.value} days'}."),
-        padx=0, pady=7)
+        cv = tk.Canvas(grid, width=cell, height=cell, bg=RAISED, highlightthickness=0, cursor="hand2")
+        cv.grid(row=i // 6, column=i % 6, padx=(0 if i % 6 == 0 else gap, 0), pady=(0, gap))
+        cv.bind("<ButtonPress-1>", lambda e, s=s: cell_press(s, e))
+        cv.bind("<B1-Motion>", lambda e: cell_motion(e))
+        cv.bind("<ButtonRelease-1>", lambda e: cell_release(e))
+        cv.slot = s
+        cells[s] = cv
+    c1, c2, c3, c4 = columns(w, 5, 2, 2, 4, pady=(2, 0))
+    b_add = Button(c1, "Add photos…", lambda: add_photos_dialog(), pady=8)
+    b_add.pack(fill="x")
+    b_left = Button(c2, "◀", lambda: move_selected(-1), pady=8)
+    b_left.pack(fill="x")
+    b_right = Button(c3, "▶", lambda: move_selected(1), pady=8)
+    b_right.pack(fill="x")
+    b_remove = Button(c4, "Remove", lambda: remove_selected(), pady=8)
+    b_remove.pack(fill="x")
+    set_opts = Stack(w)
+    set_opts.pack(fill="x", pady=(px(10), 0))
+    o = set_opts.page("album")
+    order = Choice(o, [("In order", "order"), ("Random", "random")], lambda: refresh(), pady=7)
+    order.pack(fill="x")
+    note(o, "Each press of the tag's button shows the next picture. Drag pictures to reorder.", pady=(6, 0))
+    o = set_opts.page("slideshow")
+    days = Choice(o, [(f"{d}", d) for d in (1, 2, 3, 5, 7, 14, 30)], lambda: (days_text(), refresh()), padx=0, pady=7)
     days.pack(fill="x")
-    days_note = note(w, "Moves on to the next picture at midnight every day.", pady=(6, 0))
-    wipe = Button(av, "Delete everything else on the tag first", lambda: (wipe.select(not wipe.selected), refresh()),
-                  kind="toggle", pady=8)
+    days_note = note(o, "", pady=(6, 0))
+
+    def days_text():
+        d = days.value
+        days_note.config(text=f"Next picture at midnight every {'day' if d == 1 else f'{d} days'}, "
+                              "in position order. Drag pictures to reorder.")
+
+    days_text()
+    wipe = Button(w, "Clear the tag first", lambda: (wipe.select(not wipe.selected), refresh()), kind="toggle", pady=7)
     wipe.pack(fill="x", pady=(px(8), 0))
 
-    # ----- send button + tag tools (both views) -----
-    def send_label():
-        if state["view"] == "album":
-            n = len(state["staged"])
-            word = "slideshow" if play.value == "slideshow" else "album"
-            return f"Send {n} new picture{'s' if n != 1 else ''} as {word}" if n else "Add photos to send"
-        return b_send.cget("text")
-
+    # ----- send + tag tools -----
     b_send = Button(side, "Show on tag", lambda: send(), kind="primary", font=bold, pady=14)
     b_send.pack(fill="x", pady=(px(14), 0))
-    heading(side, "TAG")
-    r = tk.Frame(side, bg=BG)
+    heading(tools, "TAG", pady=(16, 6))
+    r = tk.Frame(tools, bg=BG)
     r.pack(fill="x")
     b_beep = Button(r, "Beep", lambda: run("Beep", tag.beep))
     b_beep.pack(side="left", fill="x", expand=True, padx=(0, px(2)))
@@ -755,28 +812,56 @@ def gui(address=None, self_test=False, store_dir=None):
     b_wipe_all = Button(r, "Delete all…", lambda: delete_all())
     b_wipe_all.pack(side="left", fill="x", expand=True)
 
-    # ================= album logic =================
-    def current_album_picture(slot_no=None):
-        s = slot_no or state["selected"]
-        staged = state["staged"].get(s)
-        return staged[0] if staged else store.get(s)
+    # ================= binding the editor =================
+    def bind_scratch():
+        if state["bound"] is None:
+            return
+        flush()
+        state["bound"] = None
+        restore(state["scratch"]["editor"])
 
+    def bind_slot(s, place_scratch=False):
+        """Edit the picture in position s (with place_scratch, first put the loose picture in a free position)."""
+        flush()
+        if place_scratch and state["bound"] is None:
+            sc = state["scratch"]
+            free = [p for p in SLOTS if not has_picture(p)]
+            if sc["idx"] is not None and not sc["placed"] and free:
+                p = free[0]
+                state["plan"][p] = {"editor": dict(sc["editor"]), "idx": bytearray(sc["idx"]), "dirty": True,
+                                    "name": label_for(sc["editor"])}
+                sc["placed"] = True
+                s = p
+                say(f"Your picture is in position {p}. Add more photos, or pick a position to change it.", MUTED)
+        state["selected"] = s
+        state["bound"] = s
+        item = state["plan"].get(s)
+        restore(item["editor"] if item and item["editor"] else None)
+        draw_grid()
+
+    def has_picture(s):
+        item = state["plan"].get(s)
+        return item is not None and item["idx"] is not None
+
+    # ================= the plan: positions, order, sending =================
     def draw_cell(s):
         c = cells[s]
         c.delete("all")
-        idx = current_album_picture(s)
-        staged = s in state["staged"]
-        if idx is not None:
-            state["thumbs"][s] = ImageTk.PhotoImage(preview(idx).resize((cell, cell), Image.LANCZOS))
+        item = state["plan"].get(s)
+        if has_picture(s):
+            state["thumbs"][s] = ImageTk.PhotoImage(preview(item["idx"]).resize((cell, cell), Image.LANCZOS))
             c.create_image(0, 0, image=state["thumbs"][s], anchor="nw")
         else:
             state["thumbs"].pop(s, None)
-        badge = px(18)
-        c.create_rectangle(0, 0, badge, badge, fill=ACCENT if staged else PANEL, outline="")
-        c.create_text(badge / 2, badge / 2, text=str(s), fill=ON_ACCENT if staged else TEXT, font=caps)
-        if staged:
-            c.create_rectangle(cell - px(30), cell - px(16), cell, cell, fill=ACCENT, outline="")
-            c.create_text(cell - px(4), cell - px(3), text="NEW", anchor="se", fill=ON_ACCENT, font=caps)
+            if store.get(s) is not None and not wipe.selected:          # will be deleted from the tag
+                c.create_text(cell / 2, cell / 2 + px(6), text="DELETE", fill=BAD, font=caps)
+        new = has_picture(s) and item["dirty"]
+        badge = px(16)
+        c.create_rectangle(0, 0, badge, badge, fill=ACCENT if new else PANEL, outline="")
+        c.create_text(badge / 2, badge / 2, text=str(s), fill=ON_ACCENT if new else TEXT, font=caps)
+        drag = state["cell_drag"]
+        if drag and drag[2] and drag[3] == s and drag[0] != s:
+            c.create_rectangle(1, 1, cell - 1, cell - 1, outline=TEXT, width=px(2), dash=(4, 3))
         if s == state["selected"]:
             t = px(3)
             c.create_rectangle(t / 2, t / 2, cell - t / 2, cell - t / 2, outline=ACCENT, width=t)
@@ -785,76 +870,116 @@ def gui(address=None, self_test=False, store_dir=None):
         for s in SLOTS:
             draw_cell(s)
 
-    def render_album():
-        s = state["selected"]
-        idx = current_album_picture(s)
-        if idx is None:
-            show_hint(f"Position {s} is empty", "add photos, drop them here, or use the picture from Create")
-        else:
-            show_picture(preview(idx))
-        where = "NOT SENT YET" if s in state["staged"] else "ON THE TAG" if store.get(s) is not None else "EMPTY"
-        name = state["staged"][s][1] if s in state["staged"] else ""
-        mount.itemconfig(mount_note, text=(name[:28] + "…" if len(name) > 29 else name).upper() or f"POSITION {s:02d}")
-        mount.itemconfig(mount_pos, text=where)
-        slot_title.config(text=f"Position {s}")
-        slot_state.config(text={"NOT SENT YET": "A new picture, sent with the next album or slideshow.",
-                                "ON THE TAG": "Saved on the tag, as far as this app knows.",
-                                "EMPTY": "Nothing saved here, as far as this app knows."}[where])
+    def move(a, b):
+        """Move the picture in position a to position b; the ones in between shift by one."""
+        if a == b or state["busy"]:
+            return
+        flush()
+        row = [state["plan"].get(s) for s in SLOTS]
+        row.insert(b - 1, row.pop(a - 1))
+        plan = {}
+        for i, item in enumerate(row):
+            s = i + 1
+            if item is not None:
+                if state["plan"].get(s) is not item:
+                    item["dirty"] = True                # it has to be sent to its new position
+                plan[s] = item
+        state["plan"] = plan
+        state["selected"] = state["bound"] = b
         draw_grid()
+        update_labels()
         refresh()
 
-    def select_slot(s):
-        if not state["busy"]:
-            state["selected"] = s
-            render_album()
+    def move_selected(step):
+        s = state["selected"]
+        if 1 <= s + step <= 12:
+            move(s, s + step)
 
-    def stage(items):
-        """items: [(idx, name)] -> placed from the selected position on, skipping new pictures already there."""
-        free = [s for s in SLOTS if s >= state["selected"] and s not in state["staged"]]
-        placed = 0
-        for (idx, name), s in zip(items, free):
-            state["staged"][s] = (idx, name)
-            placed += 1
-        if view_switch.value != "album":
-            view_switch.pick("album")
-        render_album()
-        left_over = len(items) - placed
-        if left_over:
-            say(f"{placed} added. {left_over} did not fit: pick an earlier position or remove some first.", BAD)
+    def cell_press(s, e):
+        if not state["busy"]:
+            state["cell_drag"] = [s, (e.x_root, e.y_root), False, s]
+
+    def cell_motion(e):
+        drag = state["cell_drag"]
+        if not drag:
+            return
+        if not drag[2] and abs(e.x_root - drag[1][0]) + abs(e.y_root - drag[1][1]) > px(6) and has_picture(drag[0]):
+            drag[2] = True
+            for c in cells.values():
+                c.config(cursor="fleur")
+        if drag[2]:
+            over = root.winfo_containing(e.x_root, e.y_root)
+            target = getattr(over, "slot", drag[3])
+            if target != drag[3]:
+                drag[3] = target
+                draw_grid()
+
+    def cell_release(e):
+        drag, state["cell_drag"] = state["cell_drag"], None
+        for c in cells.values():
+            c.config(cursor="hand2")
+        if not drag:
+            return
+        if drag[2]:
+            move(drag[0], drag[3])
         else:
-            say(f"{placed} photo{'s' if placed != 1 else ''} added. Send them when you're ready.", MUTED)
+            bind_slot(drag[0])
+
+    def remove_selected():
+        s = state["selected"]
+        state["plan"].pop(s, None)
+        restore(None)
+        draw_grid()
 
     def add_photos(paths):
-        items = []
-        for i, path in enumerate(paths[:12]):
-            status.config(text=f"Preparing {i + 1} of {min(len(paths), 12)}…")
+        if how.value not in SET_MODES:
+            how.pick("album")
+        flush()
+        free = [s for s in SLOTS if s >= state["selected"] and not has_picture(s)]
+        free += [s for s in SLOTS if s < state["selected"] and not has_picture(s)]
+        placed = []
+        for path in paths:
+            if len(placed) == len(free):
+                break
+            status.config(text=f"Preparing {len(placed) + 1} of {min(len(paths), len(free))}…")
             root.update_idletasks()
             try:
-                items.append((photo_picture(open_image(path), fit.value, 0, style.value), os.path.basename(path)))
+                img = open_image(path)
             except Exception as e:
                 say(f"Could not read {os.path.basename(path)}: {e}", BAD)
-        if items:
-            stage(items)
+                continue
+            snap = dict(blank(), img=img, name=os.path.basename(path), fit=fit.value, style=style.value)
+            s = free[len(placed)]
+            state["plan"][s] = {"editor": snap, "idx": photo_picture(img, snap["fit"], 0, snap["style"]),
+                                "dirty": True, "name": snap["name"]}
+            placed.append(s)
+        if placed:
+            bind_slot(placed[0])
+        left_over = len(paths) - len(placed)
+        if left_over and len(placed) == len(free):
+            say(f"{len(placed)} added. {left_over} did not fit: all 12 positions are in use.", BAD)
+        elif placed:
+            say(f"{len(placed)} photo{'s' if len(placed) != 1 else ''} added. Drag to reorder, then send.", MUTED)
 
     def add_photos_dialog():
         if state["busy"]:
             return
-        paths = filedialog.askopenfilenames(title="Add photos to the album",
-                                            filetypes=[("Images", image_patterns()), ("All files", "*")])
+        paths = filedialog.askopenfilenames(title="Add photos", filetypes=[("Images", image_patterns()),
+                                                                           ("All files", "*")])
         if paths:
             add_photos(list(root.tk.splitlist(paths)) if isinstance(paths, str) else list(paths))
 
-    def use_current():
-        idx = state["create_idx"]
-        if idx is not None:
-            label = {"photo": state["name"] or "photo", "qr": "QR code", "nametag": "name tag",
-                     "card": "text card"}[show_kind.value]
-            state["staged"][state["selected"]] = (bytearray(idx), label)
-            render_album()
-
-    def unstage():
-        state["staged"].pop(state["selected"], None)
-        render_album()
+    def plan_changes():
+        """-> (pictures to send [(slot, idx)], positions to delete on the tag)"""
+        present = [s for s in SLOTS if has_picture(s)]
+        if not present:
+            return [], []
+        if wipe.selected:
+            return [(s, bytearray(state["plan"][s]["idx"])) for s in present], []
+        lowest = present[0]                             # always sent: it carries the mode and ends on screen
+        send = [(s, bytearray(state["plan"][s]["idx"])) for s in present if state["plan"][s]["dirty"] or s == lowest]
+        gone = [s for s in SLOTS if store.get(s) is not None and not has_picture(s)]
+        return send, gone
 
     def confirm(question):
         if self_test:
@@ -862,37 +987,52 @@ def gui(address=None, self_test=False, store_dir=None):
         from tkinter import messagebox
         return messagebox.askyesno(APP_NAME, question, parent=root)
 
-    def delete_slot():
-        s = state["selected"]
-        if confirm(f"Delete the picture in position {s} from the tag?"):
-            run(f"Deleting position {s}", lambda: tag.delete(s), after=lambda: (store.clear(s), render_album()))
-
     def delete_all():
-        if confirm("Delete every saved picture from the tag?"):
-            run("Deleting all saved pictures", tag.delete_all, after=lambda: (store.clear_all(), render()))
+        if not confirm("Delete every saved picture from the tag?"):
+            return
 
-    def send_album():
-        items = sorted((s, bytearray(v[0])) for s, v in state["staged"].items())
+        def after():
+            store.clear_all()
+            for s, item in list(state["plan"].items()):
+                if item["editor"] is None:
+                    del state["plan"][s]               # only known as pixels on the tag: gone now
+                else:
+                    item["dirty"] = True
+            draw_grid()
+            render()
+        run("Deleting all saved pictures", tag.delete_all, after=after)
+
+    def send_set():
+        flush()
+        items, gone = plan_changes()
         if not items:
             return
-        wiping, mode = wipe.selected, play.value
-        n_days = days.value
+        mode, wiping, random, n_days = how.value, wipe.selected, order.value == "random", days.value
 
-        def make():
+        async def make():
+            for s in gone:
+                await tag.delete(s)
             if mode == "slideshow":
-                return tag.slideshow(items, n_days, wiping)
-            return tag.album(items, wiping, random=mode == "random")
+                await tag.slideshow(items, n_days, wiping)
+            else:
+                await tag.album(items, wiping, random=random)
 
         def after():
             if wiping:
                 store.clear_all()
+            for s in gone:
+                store.clear(s)
             for s, idx in items:
                 store.set(s, idx)
-                state["staged"].pop(s, None)
-            render()
+            for item in state["plan"].values():
+                if item["idx"] is not None:
+                    item["dirty"] = False
+            draw_grid()
+            update_labels()
 
-        word = "slideshow" if mode == "slideshow" else "album"
-        run(f"Sending {len(items)} picture{'s' if len(items) != 1 else ''} as {word}", make, after=after)
+        n = len([s for s in SLOTS if has_picture(s)])
+        what = f"slideshow of {n}" if mode == "slideshow" else f"album of {n}"
+        run(f"Sending {what}", make, after=after)
 
     # ================= sending =================
     def run(name, make, after=None):
@@ -915,8 +1055,8 @@ def gui(address=None, self_test=False, store_dir=None):
     def send(*_):
         if state["busy"]:
             return
-        if state["view"] == "album":
-            return send_album()
+        if how.value in SET_MODES:
+            return send_set()
         if state["pending"]:
             render()                                   # make sure the exact picture is what goes out
         idx, way = state["idx"], how.value
@@ -924,9 +1064,6 @@ def gui(address=None, self_test=False, store_dir=None):
             return
         if way == "now":
             run("Showing on tag", lambda: tag.show(idx))
-        elif way == "album":
-            pos = slot.value
-            run(f"Saving to position {pos}", lambda: tag.save(idx, pos), after=lambda: store.set(pos, idx))
         elif way == "countdown":
             day, layout = target_day(), cd_style.value
             if day is None or day <= date.today():
@@ -935,6 +1072,17 @@ def gui(address=None, self_test=False, store_dir=None):
         else:
             layout = cal_style.value
             run("Showing calendar", lambda: tag.calendar(idx, layout))
+
+    def send_label():
+        way = how.value
+        if way in SET_MODES:
+            items, gone = plan_changes()
+            changes = len([1 for s, _ in items if state["plan"][s]["dirty"]]) + len(gone)
+            base_label = "Send slideshow" if way == "slideshow" else "Send album"
+            if not items:
+                return "Add pictures to send"
+            return base_label + (f"  ·  {changes} change{'s' if changes != 1 else ''}" if changes else "")
+        return {"now": "Show on tag", "countdown": "Start countdown", "calendar": "Show calendar"}[way]
 
     # ================= drag and drop =================
     def on_drop(event):
@@ -949,7 +1097,7 @@ def gui(address=None, self_test=False, store_dir=None):
             return getattr(event, "action", "copy")
         if missing:
             say(f"{missing} of the dropped files could not be opened.", BAD)
-        if state["view"] == "album" or len(paths) > 1:
+        if how.value in SET_MODES or len(paths) > 1:
             add_photos(paths)
         else:
             load_photo(paths[0])
@@ -977,8 +1125,8 @@ def gui(address=None, self_test=False, store_dir=None):
     dot = tk.Canvas(line, width=px(10), height=px(10), bg=PANEL, highlightthickness=0)
     dot.pack(side="left", padx=(0, px(10)))
     lamp = dot.create_oval(px(1), px(1), px(9), px(9), fill=MUTED, outline="")
-    status = tk.Label(line, text="Choose a photo, or make a QR code, name tag or text card.", bg=PANEL, fg=TEXT, anchor="w", justify="left",
-                      wraplength=px(620))
+    status = tk.Label(line, text="Choose a photo, or make a QR code, name tag or text card.", bg=PANEL, fg=TEXT,
+                      anchor="w", justify="left", wraplength=px(620))
     status.pack(side="left", fill="x", expand=True)
     details = tk.Label(line, text="Details ▸", bg=PANEL, fg=MUTED, font=small, cursor="hand2")
     details.pack(side="right")
@@ -1008,18 +1156,18 @@ def gui(address=None, self_test=False, store_dir=None):
 
     def refresh():
         idle, can_edit = not state["busy"], editable()
-        album = state["view"] == "album"
-        s = state["selected"]
-        if album:
-            b_send.config(text=send_label())
-            b_send.enable(idle and bool(state["staged"]))
+        in_set = how.value in SET_MODES
+        b_send.config(text=send_label())
+        if in_set:
+            b_send.enable(idle and any(has_picture(s) for s in SLOTS))
         else:
             b_send.enable(idle and (state["idx"] is not None or state["pending"] is not None))
         for b in (b_open, b_beep, b_clear, b_wipe_all, b_add, wipe):
             b.enable(idle)
-        b_use.enable(idle and state["create_idx"] is not None)
-        b_unstage.enable(idle and s in state["staged"])
-        b_delete.enable(idle and store.get(s) is not None)
+        s = state["selected"]
+        b_left.enable(idle and has_picture(s) and s > 1)
+        b_right.enable(idle and has_picture(s) and s < 12)
+        b_remove.enable(idle and s in state["plan"])
         for b in (b_rot, b_reset):
             b.enable(can_edit)
         for sl in (zoom, bright, contr, satur):
@@ -1028,13 +1176,9 @@ def gui(address=None, self_test=False, store_dir=None):
         for ch in (tab, text_pos, text_style, frame, frame_colour):
             ch.enable(photo_tools)
         e_photo_text.config(state="normal" if photo_tools else "disabled")
-        for ch in (view_switch, show_kind, fit, style, tag_colour, card_colour, how, slot, cd_style, cal_style,
-                   play, days):
+        for ch in (show_kind, fit, style, tag_colour, card_colour, how, cd_style, cal_style, order, days):
             ch.enable(idle)
-        if album:
-            mount.config(cursor="hand2" if idle and current_album_picture() is None else "arrow")
-        else:
-            mount.config(cursor="fleur" if can_edit else "hand2" if show_kind.value == "photo" and idle else "arrow")
+        mount.config(cursor="fleur" if can_edit else "hand2" if show_kind.value == "photo" and idle else "arrow")
 
     def poll():
         try:
@@ -1077,11 +1221,18 @@ def gui(address=None, self_test=False, store_dir=None):
     if MAC:
         root.createcommand("tk::mac::Quit", close)
     pages.show("photo")
-    views.show("create")
-    tools.show("create")
-    plays.show("order")
+    ways.show("now")
+    set_opts.show("album")
     enable_drop()
-    how_changed()
+    root.update_idletasks()                          # buttons may make the column wider than planned: fill it
+    width = max(side_w, side.winfo_reqwidth())
+    cell = (width - 5 * gap) // 6
+    for c in cells.values():
+        c.config(width=cell, height=cell)
+    for lab in notes:
+        lab.config(wraplength=width)
+    cd_hint.config(wraplength=width)
+    draw_grid()
     render()
     root.resizable(False, False)
     root.after(80, poll)
@@ -1125,22 +1276,36 @@ def gui(address=None, self_test=False, store_dir=None):
             tag_name.set("Sam Rivera")
             render()
             assert state["idx"] is not None, "name tag did not render"
-            for way in ("album", "countdown", "calendar", "now"):
+            for way in ("countdown", "calendar", "now"):
                 how.pick(way)
-            view_switch.pick("album")
-            use_current()
-            assert 1 in state["staged"], "picture from Create was not added"
-            select_slot(3)
+            # album: the loose picture moves in, more photos are added, reordered and edited
+            how.pick("album")
+            assert has_picture(1) and state["plan"][1]["editor"]["kind"] == "nametag", "picture did not move in"
             on_drop(type("Drop", (), {"data": f"{{{demo}}} {{{demo}}}"})())
-            assert {1, 3, 4} <= set(state["staged"]), "dropped photos were not added to the album"
-            unstage()
-            for mode in ("random", "slideshow", "order"):
-                play.pick(mode)
-            store.set(5, state["staged"][1][0])
-            select_slot(5)
-            assert b_delete.enabled, "saved position cannot be deleted"
-            view_switch.pick("create")
-            show_kind.pick("photo")
+            assert has_picture(2) and has_picture(3), "dropped photos were not added"
+            third = state["plan"][3]
+            move(3, 1)
+            assert state["plan"][1] is third and state["plan"][2]["editor"]["kind"] == "nametag", "reorder failed"
+            bind_slot(2)
+            assert show_kind.value == "nametag" and tag_name.get() == "Sam Rivera", "editor did not load position 2"
+            tag_colour.pick("green")
+            render()
+            bind_slot(1)
+            assert show_kind.value == "photo", "editor did not load position 1"
+            frame.pick("polaroid")
+            render()
+            assert state["plan"][1]["editor"]["frame"] == "polaroid", "edit did not reach the position"
+            move_selected(1)
+            assert state["selected"] == 2, "move button failed"
+            store.set(7, state["plan"][2]["idx"])
+            items, gone = plan_changes()
+            assert gone == [7] and [s for s, _ in items] == [1, 2, 3], f"wrong plan {[s for s, _ in items]} {gone}"
+            how.pick("slideshow")
+            days.pick(7)
+            bind_slot(5)
+            remove_selected()
+            how.pick("now")
+            assert show_kind.value == "nametag" and state["bound"] is None, "loose picture not restored"
             root.update()
             shot = os.environ.get("SLIDETAG_SELFTEST_SHOT")      # used by CI to look at the window
             if shot:
