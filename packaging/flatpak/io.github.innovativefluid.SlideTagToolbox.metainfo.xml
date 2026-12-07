@@ -9,7 +9,7 @@
     <name>innovativefluid</name>
   </developer>
   <description>
-    <p>Send photos, QR codes and name tags to a KODAK SlideTag e-paper keychain over Bluetooth, without the phone app or an account. Crop and adjust photos, save them to the album, or start a countdown.</p>
+    <p>Send photos, QR codes, name tags and text cards to a KODAK SlideTag e-paper keychain over Bluetooth, without the phone app or an account. Crop and adjust photos, add text and frames, manage the album and slideshow, or start a countdown.</p>
     <p>Unofficial. Not affiliated with Kodak or RETO.</p>
   </description>
   <launchable type="desktop-id">io.github.innovativefluid.SlideTagToolbox.desktop</launchable>
@@ -17,6 +17,7 @@
   <url type="bugtracker">https://github.com/innovativefluid/kodak-slidetag-toolbox/issues</url>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.5.0" date="2026-12-07"/>
     <release version="0.4.0" date="2026-12-06"/>
   </releases>
 </component>

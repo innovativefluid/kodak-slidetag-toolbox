@@ -5,18 +5,39 @@ import sys
 from datetime import date
 
 from . import __version__
-from .content import COLOURS, render_nametag, render_qr
-from .core import Tag, dither, load, preview
+from .album import AlbumStore
+from .content import (COLOURS, FRAME_COLOURS, FRAMES, TEXT_POSITIONS, TEXT_STYLES, photo_picture, render_card,
+                      render_nametag, render_qr)
+from .core import SLOTS, Tag, dither, open_image, preview
 
 
 def pictures(a):
     edits = dict(zoom=a.zoom, brightness=a.brightness, contrast=a.contrast, saturation=a.saturation)
-    out = [load(p, a.fit, a.rotate, a.dither, **edits) for p in a.photos]
+    look = dict(frame=a.frame, colour=a.frame_colour, text=a.text, position=a.text_position, style=a.text_style)
+    out = [photo_picture(open_image(p), a.fit, a.rotate, a.dither, **look, **edits) for p in a.photos]
     if a.qr:
         out.append(dither(render_qr(a.qr, a.caption), "none"))
     if a.nametag:
         out.append(dither(render_nametag(a.nametag, a.top, a.line, a.colour), "none"))
+    if a.card is not None or a.body:
+        out.append(dither(render_card(a.card or "", (a.body or "").replace("\\n", "\n"), a.colour), "none"))
     return out
+
+
+def slot_list(text):
+    """'1,3,5-7' -> [1, 3, 5, 6, 7]"""
+    out = set()
+    for part in text.replace(" ", "").split(","):
+        if not part:
+            continue
+        lo, _, hi = part.partition("-")
+        lo, hi = int(lo), int(hi or lo)
+        if lo > hi or lo not in SLOTS or hi not in SLOTS:
+            raise argparse.ArgumentTypeError("positions run from 1 to 12, e.g. 1,3,5-7")
+        out.update(range(lo, hi + 1))
+    if not out:
+        raise argparse.ArgumentTypeError("give positions like 1,3,5-7")
+    return sorted(out)
 
 
 async def send(a, images):
@@ -24,23 +45,38 @@ async def send(a, images):
         print(f"\r  page {done}/{total}", end="\n" if done == total else "", flush=True)
 
     tag = Tag(address=a.address, progress=progress)
+    store = AlbumStore()
     await tag.connect()
     try:
         if a.beep:
             await tag.beep()
         if a.clear:
             await tag.clear()
+        if a.delete_all:
+            await tag.delete_all()
+            store.clear_all()
+        for slot in a.delete or []:
+            await tag.delete(slot)
+            store.clear(slot)
         if images and a.countdown:
             await tag.countdown(images[0], a.countdown, a.style)
         elif images and a.calendar:
             await tag.calendar(images[0], a.style)
-        elif len(images) == 1 and not a.slot:
+        elif len(images) == 1 and not a.slot and not a.slideshow:
             await tag.show(images[0])
         elif images:
             first = a.slot or 1
             if first + len(images) - 1 > 12:
                 raise RuntimeError("The tag has 12 positions")
-            await tag.album([(first + i, im) for i, im in enumerate(images)], a.wipe)
+            items = [(first + i, im) for i, im in enumerate(images)]
+            if a.slideshow:
+                await tag.slideshow(items, a.slideshow, a.wipe)
+            else:
+                await tag.album(items, a.wipe, a.random)
+            if a.wipe:
+                store.clear_all()
+            for slot, idx in items:
+                store.set(slot, idx)
         print("Done")
     finally:
         await tag.disconnect()
@@ -58,12 +94,17 @@ def self_test(window=True):
     payload = core.build_payload(idx)
     assert payload[:4] == b"XTEK" and len(core.page_packets(payload)) <= core.MAX_PAGES
     assert set(dither(render_qr("https://example.org", "Scan me"), "none")) == {0, 1}
+    from .content import photo_picture, render_card
+    assert set(dither(render_card("To do", "- a\n[x] b", "green"), "none")) == {0, 1, 6}
+    framed = photo_picture(core.normalize(demo_image()), frame="polaroid", colour="red", text="Hi", style="outline")
+    assert not bytes(framed).translate(None, core.VALID_CODES)
     assert len(set(dither(render_nametag("Sam Rivera", line="Team"), "none"))) >= 3
     from bleak.backends.client import get_platform_client_backend_type
     from bleak.backends.scanner import get_platform_scanner_backend_type
     get_platform_client_backend_type()
     get_platform_scanner_backend_type()
     if window:
+        import tkinterdnd2  # noqa: F401  (drag and drop)
         from .gui import gui
         if gui(self_test=True):
             return 1
@@ -81,10 +122,17 @@ def main(argv=None):
     g.add_argument("--nametag", metavar="NAME", help="show a name tag")
     g.add_argument("--top", default="HELLO, MY NAME IS", help="name tag top line")
     g.add_argument("--line", default="", help="name tag bottom line")
-    g.add_argument("--colour", choices=list(COLOURS), default="red", help="name tag colour")
+    g.add_argument("--colour", choices=list(COLOURS), default="red", help="name tag / text card colour")
+    g.add_argument("--card", metavar="TITLE", help="show a text card with this title (can be empty)")
+    g.add_argument("--body", metavar="TEXT", help="text card text; \\n starts a new line, '- ' a bullet, '[ ]' a check box")
     g = p.add_argument_group("how to send")
     g.add_argument("--slot", type=int, choices=range(1, 13), metavar="1-12", help="save starting at this album position")
     g.add_argument("--wipe", action="store_true", help="delete what is saved on the tag before an album upload")
+    g.add_argument("--random", action="store_true", help="album: the tag's button picks a random picture")
+    g.add_argument("--slideshow", type=int, choices=range(1, 31), metavar="DAYS",
+                   help="save as a slideshow that moves on at midnight every DAYS days (1-30)")
+    g.add_argument("--delete", type=slot_list, metavar="1,3,5-7", help="delete these album positions on the tag")
+    g.add_argument("--delete-all", action="store_true", help="delete every saved picture on the tag")
     g.add_argument("--countdown", type=date.fromisoformat, metavar="YYYY-MM-DD", help="count down to this day over the picture")
     g.add_argument("--calendar", action="store_true", help="show today's date over the picture")
     g.add_argument("--style", type=int, choices=range(1, 7), default=1, metavar="1-6", help="countdown / calendar style")
@@ -95,6 +143,11 @@ def main(argv=None):
     g.add_argument("--zoom", type=float, default=1.0, metavar="1-4", help="crop in towards the centre")
     for name in ("brightness", "contrast", "saturation"):
         g.add_argument(f"--{name}", type=int, default=0, metavar="-100..100")
+    g.add_argument("--text", default="", help="text on the photo")
+    g.add_argument("--text-position", choices=TEXT_POSITIONS, default="bottom")
+    g.add_argument("--text-style", choices=TEXT_STYLES, default="dark", help="dark band, light band or outlined letters")
+    g.add_argument("--frame", choices=FRAMES, default="none")
+    g.add_argument("--frame-colour", choices=list(FRAME_COLOURS), default="white")
     g = p.add_argument_group("tag")
     g.add_argument("--address", help="Bluetooth address of the tag (default: first MS01… found)")
     g.add_argument("--beep", action="store_true", help="make the tag beep")
@@ -109,10 +162,10 @@ def main(argv=None):
         except Exception as e:
             print(f"self-test failed: {e!r}", file=sys.stderr)
             return 1
-    has_picture = bool(a.photos or a.qr or a.nametag)
-    if (a.preview or a.countdown or a.calendar) and not has_picture:
-        p.error("--preview, --countdown and --calendar need a photo, --qr or --nametag")
-    if not (has_picture or a.beep or a.clear):
+    has_picture = bool(a.photos or a.qr or a.nametag or a.card is not None or a.body)
+    if (a.preview or a.countdown or a.calendar or a.slideshow) and not has_picture:
+        p.error("--preview, --countdown, --calendar and --slideshow need a photo, --qr, --nametag or --card")
+    if not (has_picture or a.beep or a.clear or a.delete or a.delete_all):
         from .gui import gui
         return gui(a.address)
     try:

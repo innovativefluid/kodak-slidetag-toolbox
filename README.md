@@ -1,6 +1,6 @@
 # SlideTag Toolbox
 
-Send photos, QR codes and name tags to a **KODAK SlideTag** e-paper keychain over Bluetooth,
+Send photos, QR codes, name tags and text cards to a **KODAK SlideTag** e-paper keychain over Bluetooth,
 from Windows, macOS or Linux. No phone app, no account.
 
 ![SlideTag Toolbox](docs/screenshot.png)
@@ -20,14 +20,26 @@ app and choose **Open** the first time. Linux Flatpak: `flatpak install --user S
 
 ## Use
 
-1. **Show** a photo, a QR code (link or text) or a name tag.
-2. **Edit** a photo: drag to move, scroll or Zoom to crop, set brightness, contrast and saturation.
+**Create a picture**
+
+1. **Show** a photo, a QR code, a name tag or a text card. Drop a photo onto the window to open it.
+2. **Edit** a photo: drag to move, scroll or Zoom to crop, set brightness, contrast and saturation,
+   add **text** (dark or light band, or outlined letters) and a **frame** (border, polaroid, rounded, circle).
 3. **Send as**: now, to one of the 12 album positions, as a countdown to a day, or with the calendar.
 4. Press the button on the tag to wake it, then send.
 
-| QR code | Name tag |
+A text card turns lines starting with `- ` into bullets and `[ ]` / `[x]` into check boxes, so it also works as a to-do list.
+
+**Album on the tag**
+
+Add or drop several photos at once, or place the picture you made in Create, then send them all together.
+The tag either steps through them when you press its button (in order or at random) or runs them as a
+**slideshow** that moves on at midnight every 1 to 30 days. Single positions or the whole album can be deleted.
+The tag can't report what it holds, so the app shows what it last saved there.
+
+| Album | Text card |
 | --- | --- |
-| ![QR code](docs/qr-code.png) | ![Name tag](docs/name-tag.png) |
+| ![Album](docs/album.png) | ![Text card](docs/text-card.png) |
 
 ## Command line
 
@@ -38,6 +50,10 @@ Installed from source the command is `slidetag`; in the Windows build it is `sli
     slidetag a.jpg b.jpg c.jpg                    # album positions 1-3
     slidetag --qr https://example.org --caption "Scan me"
     slidetag --nametag "Sam Rivera" --line "Platform team" --colour blue
+    slidetag --card "To do" --body '- Milk\n[ ] Call grandma'
+    slidetag photo.jpg --frame polaroid --text "Summer 2026"
+    slidetag a.jpg b.jpg c.jpg --slideshow 3       # slideshow, next picture every 3 days
+    slidetag --delete 2,5                         # delete album positions
     slidetag photo.jpg --countdown 2027-06-30 --style 2
     slidetag --self-test                          # check the installation, no tag needed
     slidetag --help
@@ -55,10 +71,11 @@ Tests: `pip install pytest && pytest`. Release builds are made by the GitHub wor
 
 ## Notes
 
-- Early version. The data sent to the tag is checked byte for byte against the web tool below, but it has
-  seen little testing on real tags. Please open an issue with the text under **Details** if something fails.
+- Early version, tested on a real tag on Linux. If something fails, please open an issue with the text
+  under **Details**.
 - Countdown and calendar are drawn by the tag itself over your picture, so the preview cannot show them.
-- On Linux the tag needs BlueZ; the Flatpak may only read your Pictures, Downloads, Documents and Desktop folders.
+- On Linux the tag needs BlueZ. The Flatpak can only read your Pictures, Downloads, Documents and Desktop folders,
+  so photos dropped from elsewhere can't be opened there.
 - Unofficial. Not affiliated with Kodak or RETO. The protocol was worked out by
   [Fexiven/kodak-slidetag](https://github.com/Fexiven/kodak-slidetag).
 

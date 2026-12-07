@@ -2,5 +2,6 @@
 bleak==3.1.0
 pillow==13.0.0
 segno==1.6.6
+tkinterdnd2==0.7.0
 pyinstaller==6.22.3
 pytest==9.2.0

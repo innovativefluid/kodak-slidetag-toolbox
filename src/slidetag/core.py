@@ -14,11 +14,13 @@ WRITE = "00002760-08c2-11e1-9073-0e8ac72e0001"
 NOTIFY = "00002760-08c2-11e1-9073-0e8ac72e0002"
 W = H = 240
 PAGE, MAX_PAGES, MIN_PAYLOAD = 1211, 24, 4096
-SHOW, ALBUM, CALENDAR, COUNTDOWN = 1, 2, 4, 5       # modes
-DISPLAY, SAVE_SHOW, SAVE, DEL_ALL, DEL_ALL_QUIET = 0, 1, 2, 4, 5   # actions
+SHOW, ALBUM, SLIDESHOW, CALENDAR, COUNTDOWN = 1, 2, 3, 4, 5      # modes
+DISPLAY, SAVE_SHOW, SAVE, DEL_ONE, DEL_ALL, DEL_ALL_QUIET = 0, 1, 2, 3, 4, 5   # actions
+SLOTS = range(1, 13)             # album positions
 # (device colour code, RGB the picture is dithered against)
 PALETTE = [(0, (35, 25, 40)), (1, (210, 218, 220)), (2, (230, 220, 20)),
            (3, (170, 60, 40)), (5, (70, 80, 160)), (6, (60, 130, 80))]
+VALID_CODES = bytes(c for c, _ in PALETTE)
 MAGIC = b"XTE"
 MAX_PIXELS = 100_000_000          # refuse absurdly large images instead of exhausting memory
 RX_LIMIT = 4096                  # replies are a few bytes; never buffer more than this
@@ -151,21 +153,22 @@ def normalize(img, limit=1600):
     return img
 
 
-def _scale(img, fit, zoom):
-    return (min if fit == "contain" else max)(W / img.width, H / img.height) * max(1.0, zoom)
+def _scale(img, fit, zoom, size=(W, H)):
+    return (min if fit == "contain" else max)(size[0] / img.width, size[1] / img.height) * max(1.0, zoom)
 
 
-def clamp_pan(img, fit="cover", rot=0, zoom=1.0, pan=(0, 0)):
-    """Limit a drag (in tag pixels) so the picture cannot leave the screen."""
+def clamp_pan(img, fit="cover", rot=0, zoom=1.0, pan=(0, 0), size=(W, H)):
+    """Limit a drag (in tag pixels) so the picture cannot leave its area."""
     if rot % 360:
         img = img.transpose(ROTATE[rot % 360])
-    s = _scale(img, fit, zoom)
-    mx, my = max(0.0, (img.width * s - W) / 2), max(0.0, (img.height * s - H) / 2)
+    s = _scale(img, fit, zoom, size)
+    mx, my = max(0.0, (img.width * s - size[0]) / 2), max(0.0, (img.height * s - size[1]) / 2)
     return max(-mx, min(mx, pan[0])), max(-my, min(my, pan[1]))
 
 
-def prepare(img, fit="cover", rot=0, zoom=1.0, pan=(0, 0), brightness=0, contrast=0, saturation=0, fast=False):
-    """Normalized image -> 240x240 RGB.
+def prepare(img, fit="cover", rot=0, zoom=1.0, pan=(0, 0), brightness=0, contrast=0, saturation=0, fast=False,
+            size=(W, H)):
+    """Normalized image -> RGB picture of `size` (the whole screen unless a frame leaves less room).
 
     fit: 'cover' crops to fill, 'contain' adds white bars. zoom >= 1 and pan (tag pixels) choose the crop.
     brightness / contrast / saturation run from -100 to 100, 0 = unchanged.
@@ -174,18 +177,19 @@ def prepare(img, fit="cover", rot=0, zoom=1.0, pan=(0, 0), brightness=0, contras
         img = img.transpose(ROTATE[rot % 360])
     zoom = max(1.0, min(8.0, float(zoom)))
     brightness, contrast, saturation = (max(-100, min(100, v)) for v in (brightness, contrast, saturation))
-    s = _scale(img, fit, zoom)
-    dx, dy = clamp_pan(img, fit, 0, zoom, pan)
-    left, top = img.width / 2 - (W / 2 + dx) / s, img.height / 2 - (H / 2 + dy) / s
-    box = (max(0.0, left), max(0.0, top), min(float(img.width), left + W / s), min(float(img.height), top + H / s))
+    w, h = size
+    s = _scale(img, fit, zoom, size)
+    dx, dy = clamp_pan(img, fit, 0, zoom, pan, size)
+    left, top = img.width / 2 - (w / 2 + dx) / s, img.height / 2 - (h / 2 + dy) / s
+    box = (max(0.0, left), max(0.0, top), min(float(img.width), left + w / s), min(float(img.height), top + h / s))
     x0, y0 = round((box[0] - left) * s), round((box[1] - top) * s)
-    size = (max(1, min(W - x0, round((box[2] - box[0]) * s))), max(1, min(H - y0, round((box[3] - box[1]) * s))))
-    part = img.resize(size, Image.BILINEAR if fast else Image.LANCZOS, box=box)
+    part_size = (max(1, min(w - x0, round((box[2] - box[0]) * s))), max(1, min(h - y0, round((box[3] - box[1]) * s))))
+    part = img.resize(part_size, Image.BILINEAR if fast else Image.LANCZOS, box=box)
     for enhancer, v in ((ImageEnhance.Brightness, brightness), (ImageEnhance.Contrast, contrast),
                         (ImageEnhance.Color, saturation)):
         if v:
             part = enhancer(part).enhance(1 + v / 100)
-    out = Image.new("RGB", (W, H), "white")
+    out = Image.new("RGB", size, "white")
     out.paste(part, (x0, y0))
     return out
 
@@ -416,9 +420,11 @@ class Tag:
             raise RuntimeError(f"{name} rejected" + (f" (status 0x{r[7]:02x})" if len(r) > 7 else ""))
         return r
 
-    async def transfer(self, idx, slot, mode, action, index=None, target=0, retries=2):
+    async def transfer(self, idx, slot, mode, action, index=None, target=0, interval=0, retries=2):
         if len(idx) != W * H:
             raise ValueError("Picture must be 240x240")
+        if bytes(idx).translate(None, VALID_CODES):
+            raise ValueError("Picture contains colours the tag does not have")
         file = build_payload(idx)
         pages = page_packets(file)
         self.log(f"Sending {len(file)} bytes in {len(pages)} pages…")
@@ -428,7 +434,7 @@ class Tag:
                 await self._write(p)
                 self.progress(i + 1, len(pages))
                 await asyncio.sleep(0.002)
-            r = await self.command("confirm", confirm_order(mode, action, slot if index is None else index, 0, target), 20)
+            r = await self.command("confirm", confirm_order(mode, action, slot if index is None else index, interval, target), 20)
             if len(r) > 7 and r[7] == 0xFF:
                 return
             self.log(f"The tag rejected the image (try {attempt}/{retries + 1})")
@@ -443,18 +449,48 @@ class Tag:
             raise ValueError("Album positions run from 1 to 12")
         await self.transfer(idx, slot, ALBUM, SAVE_SHOW)
 
-    async def album(self, items, wipe=False):
-        """items: [(slot, idx)]. Lowest slot is sent last so it ends up on screen."""
+    async def album(self, items, wipe=False, random=False, mode=ALBUM, days=1):
+        """Save several pictures. items: [(slot, idx)].
+
+        mode ALBUM: the tag's button steps through them in order, or at random.
+        mode SLIDESHOW: the tag moves on by itself at midnight every `days` days (1-30).
+        wipe: delete everything saved on the tag first. The lowest slot is sent last so it ends up on screen.
+        """
         items = sorted(items, key=lambda q: q[0])
+        if not items:
+            raise ValueError("Nothing to send")
+        slots = [s for s, _ in items]
+        if len(set(slots)) != len(slots) or not all(s in SLOTS for s in slots):
+            raise ValueError("Each picture needs its own position from 1 to 12")
+        if mode not in (ALBUM, SLIDESHOW):
+            raise ValueError("mode must be ALBUM or SLIDESHOW")
+        days = max(1, min(30, int(days)))
         items.append(items.pop(0))
         if len(items) > 1:
-            await self.command("switch mode", switch_mode_order())
+            try:
+                await self.command("switch mode", switch_mode_order(random))
+            except RuntimeError as e:
+                self.log(f"Order setting: {e}")
         if wipe:
-            await self.command("delete all", confirm_order(ALBUM, DEL_ALL_QUIET, 0))
+            try:
+                await self.command("delete all", confirm_order(mode, DEL_ALL_QUIET, 0))
+            except RuntimeError as e:
+                self.log(f"Delete before sending: {e}")
         for i, (slot, idx) in enumerate(items):
+            last = i == len(items) - 1
             self.log(f"[{i + 1}/{len(items)}] position {slot}")
-            await self.transfer(idx, slot, ALBUM, SAVE_SHOW if i == len(items) - 1 else SAVE)
+            interval = (days if last else 1) if mode == SLIDESHOW else 0
+            await self.transfer(idx, slot, mode, SAVE_SHOW if last else SAVE, interval=interval)
             await asyncio.sleep(0.1)
+
+    async def slideshow(self, items, days=1, wipe=True):
+        await self.album(items, wipe=wipe, mode=SLIDESHOW, days=days)
+
+    async def delete(self, slot):
+        """Delete one saved picture."""
+        if slot not in SLOTS:
+            raise ValueError("Album positions run from 1 to 12")
+        await self.expect_ok(f"delete position {slot}", confirm_order(ALBUM, DEL_ONE, slot))
 
     async def countdown(self, idx, day, layout=1):
         """Picture with the tag's own countdown to local midnight of `day` (a date) drawn over it."""
@@ -479,5 +515,6 @@ class Tag:
     async def beep(self):
         await self.command("beep", find_order())
 
-    async def delete_all(self):
-        await self.expect_ok("delete all", confirm_order(ALBUM, DEL_ALL, 0))
+    async def delete_all(self, refresh=True):
+        """Delete every saved picture. refresh redraws the screen afterwards."""
+        await self.expect_ok("delete all", confirm_order(ALBUM, DEL_ALL if refresh else DEL_ALL_QUIET, 0))

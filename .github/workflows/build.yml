@@ -201,6 +201,6 @@ jobs:
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
           flags=""
-          case "$tag" in v0.*|*-*) flags="--prerelease" ;; esac
+          case "$tag" in *-*) flags="--prerelease" ;; esac
           gh release create "$tag" * --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "SlideTag Toolbox $version" --notes-file ../packaging/release-notes.md $flags

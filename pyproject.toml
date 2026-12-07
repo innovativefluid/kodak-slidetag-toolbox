@@ -9,7 +9,7 @@ description = "Send photos, QR codes and name tags to a KODAK SlideTag over Blue
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
-dependencies = ["bleak>=0.22", "pillow>=10.1", "segno>=1.5"]
+dependencies = ["bleak>=0.22", "pillow>=10.1", "segno>=1.5", "tkinterdnd2>=0.4"]
 
 [project.urls]
 Homepage = "https://github.com/innovativefluid/kodak-slidetag-toolbox"

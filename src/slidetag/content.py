@@ -1,4 +1,5 @@
-"""Pictures made by the app itself: QR codes and name tags. Drawn in the tag's exact colours."""
+"""Pictures made by the app itself, and what it draws on photos: QR codes, name tags, text cards,
+text on photos and frames. Everything is drawn in the tag's exact colours without anti-aliasing."""
 import os
 import shutil
 import subprocess
@@ -7,10 +8,15 @@ from functools import lru_cache
 
 from PIL import Image, ImageDraw, ImageFont
 
-from .core import H, PALETTE, W
+from .core import _PREVIEW_PALETTE, H, PALETTE, W
 
 BLACK, WHITE, YELLOW, RED, BLUE, GREEN = (rgb for _, rgb in PALETTE)
 COLOURS = {"red": RED, "blue": BLUE, "green": GREEN, "yellow": YELLOW, "black": BLACK}
+FRAME_COLOURS = {"white": WHITE, "black": BLACK, "red": RED, "blue": BLUE, "green": GREEN, "yellow": YELLOW}
+CODE = {rgb: code for code, rgb in PALETTE}
+FRAMES = ("none", "border", "polaroid", "rounded", "circle")
+TEXT_POSITIONS = ("top", "bottom")
+TEXT_STYLES = ("dark", "light", "outline")
 
 
 MAX_TEXT = 300                  # longest text accepted for a QR code, caption or name tag line
@@ -74,7 +80,12 @@ def _wrap(draw, text, font, width, max_lines):
     return lines + [line] if line else lines
 
 
-def _text_box(draw, text, box, colour, bold=True, max_size=96, min_size=9, max_lines=2):
+def _ink(colour):
+    """Readable text colour on a background colour."""
+    return BLACK if colour in (WHITE, YELLOW) else WHITE
+
+
+def _text_box(draw, text, box, colour, bold=True, max_size=96, min_size=9, max_lines=2, stroke=0, stroke_fill=None):
     """Draw text centred in box (x0, y0, x1, y1) at the largest size that fits."""
     x0, y0, x1, y1 = box
     for size in range(max_size, min_size - 1, -1):
@@ -90,7 +101,13 @@ def _text_box(draw, text, box, colour, bold=True, max_size=96, min_size=9, max_l
         font, lines, step = _font(min_size, bold), [text], min_size + 3
     y = y0 + (y1 - y0 - step * len(lines)) / 2
     for line in lines:
-        draw.text(((x0 + x1) / 2, y + step / 2), line, font=font, fill=colour, anchor="mm")
+        at = ((x0 + x1) / 2, y + step / 2)
+        if stroke:            # outline drawn by hand: Pillow's stroke can leave stray values in palette images
+            for dx in range(-stroke, stroke + 1):
+                for dy in range(-stroke, stroke + 1):
+                    if (dx or dy) and dx * dx + dy * dy <= stroke * stroke + 1:
+                        draw.text((at[0] + dx, at[1] + dy), line, font=font, fill=stroke_fill, anchor="mm")
+        draw.text(at, line, font=font, fill=colour, anchor="mm")
         y += step
 
 
@@ -175,3 +192,202 @@ def demo_image():
     d.polygon([(0, h), (0, 720), (260, 600), (560, h)], fill=(176, 66, 44))
     d.polygon([(380, h), (700, 690), (w, 780), (w, h)], fill=(40, 90, 60))
     return im
+
+
+# ---------- text cards ----------
+MAX_CARD = 800                  # characters of card text
+MAX_CARD_LINES = 24
+
+
+def _wrap_all(draw, text, font, width):
+    """Wrap text into as many lines as needed; words longer than a line are split."""
+    lines, line = [], ""
+    for word in text.split():
+        while draw.textlength(word, font=font) > width and len(word) > 1:
+            cut = len(word) - 1
+            while cut > 1 and draw.textlength(word[:cut], font=font) > width:
+                cut -= 1
+            if line:
+                lines.append(line)
+                line = ""
+            lines.append(word[:cut])
+            word = word[cut:]
+        trial = f"{line} {word}".strip()
+        if draw.textlength(trial, font=font) <= width:
+            line = trial
+        else:
+            lines.append(line)
+            line = word
+    return lines + [line] if line else lines or [""]
+
+
+def _card_items(body):
+    """Body text -> [(kind, text)]. kind: text | bullet | todo | done. Blank lines become gaps."""
+    items = []
+    for raw in str(body).replace("\r", "").split("\n")[:MAX_CARD_LINES]:
+        line = " ".join(raw.split())
+        low = line.lower()
+        if not line:
+            items.append(("gap", ""))
+        elif low.startswith(("[x]", "[✓]")):
+            items.append(("done", line[3:].strip()))
+        elif line.startswith("[]") or line.startswith("[ ]"):
+            items.append(("todo", line[line.index("]") + 1:].strip()))
+        elif line[:2] in ("- ", "* ", "• "):
+            items.append(("bullet", line[2:].strip()))
+        else:
+            items.append(("text", line))
+    while items and items[-1][0] == "gap":
+        items.pop()
+    return items
+
+
+def render_card(title="", body="", colour="blue"):
+    """Text card: optional title band, then text. Lines starting with "- " become bullets,
+    "[ ]" and "[x]" become check boxes, so it doubles as a to-do list."""
+    band = COLOURS.get(colour, BLUE)
+    title, body = _clean(title, 80), str(body)[:MAX_CARD]
+    items = _card_items(body)
+    if not title and not items:
+        raise ValueError("Type a title or some text")
+    im, d = _canvas()
+    top = 8
+    if title:
+        d.rectangle((0, 0, W, 51), fill=band)
+        _text_box(d, title, (12, 6, W - 12, 46), _ink(band), max_size=30, max_lines=1)
+        top = 62
+    left, right, bottom = 14, W - 14, H - 10
+    for size in range(30, 9, -1):
+        font = _font(size, False)
+        asc, desc = font.getmetrics()
+        step, box = round((asc + desc) * 1.08), round(size * 0.62)
+        indent = box + round(size * 0.45)
+        laid, y = [], 0
+        for kind, text in items:
+            if kind == "gap":
+                y += step // 2
+                continue
+            pad = indent if kind != "text" else 0
+            lines = _wrap_all(d, text, font, right - left - pad)
+            laid.append((kind, lines, y, pad))
+            y += step * len(lines) + round(step * 0.12)
+        if top + y <= bottom:
+            break
+    else:
+        raise ValueError("That is too much text for one card")
+    for kind, lines, y, pad in laid:
+        y += top
+        mid = y + step / 2
+        if kind == "bullet":
+            r = max(2, size // 6)
+            d.ellipse((left + box / 2 - r, mid - r, left + box / 2 + r, mid + r), fill=band)
+        elif kind in ("todo", "done"):
+            b0 = (left, round(mid - box / 2), left + box, round(mid + box / 2))
+            d.rectangle(b0, outline=BLACK, width=max(1, size // 12))
+            if kind == "done":
+                inset = max(2, box // 5)
+                d.rectangle((b0[0] + inset, b0[1] + inset, b0[2] - inset, b0[3] - inset), fill=band)
+        for line in lines:
+            d.text((left + pad, y + step / 2), line, font=font, fill=BLACK if kind != "done" else _dim(band), anchor="lm")
+            if kind == "done" and line:
+                lw = d.textlength(line, font=font)
+                d.line((left + pad, y + step / 2, left + pad + lw, y + step / 2), fill=BLACK, width=max(1, size // 14))
+            y += step
+    return im
+
+
+def _dim(band):
+    return band if band not in (YELLOW, BLACK) else BLACK
+
+
+# ---------- frames and text on photos ----------
+def photo_box(frame="none"):
+    """Where the photo goes for a frame: (x, y, width, height) on the 240x240 screen."""
+    return {"border": (10, 10, 220, 220), "polaroid": (12, 12, 216, 178)}.get(frame, (0, 0, W, H))
+
+
+def place(photo, frame="none", colour="white"):
+    """Put a photo prepared at photo_box(frame) size onto a full screen in the frame colour, ready to dither."""
+    x, y, w, h = photo_box(frame)
+    if (x, y, w, h) == (0, 0, W, H):
+        return photo
+    out = Image.new("RGB", (W, H), FRAME_COLOURS.get(colour, WHITE))
+    out.paste(photo, (x, y))
+    return out
+
+
+def _draw_decoration(im, fill, frame, colour, text, position, style):
+    """Draw frame and text on im. fill(rgb) gives the value to paint with: a colour code or the RGB itself."""
+    d = ImageDraw.Draw(im)
+    d.fontmode = "1"
+    fc = FRAME_COLOURS.get(colour, WHITE)
+    x, y, w, h = photo_box(frame)
+    if frame in ("border", "polaroid"):
+        d.rectangle((0, 0, W - 1, y - 1), fill=fill(fc))
+        d.rectangle((0, y + h, W - 1, H - 1), fill=fill(fc))
+        d.rectangle((0, 0, x - 1, H - 1), fill=fill(fc))
+        d.rectangle((x + w, 0, W - 1, H - 1), fill=fill(fc))
+    elif frame in ("rounded", "circle"):
+        mask = Image.new("1", (W, H), 1)
+        md = ImageDraw.Draw(mask)
+        if frame == "rounded":
+            md.rounded_rectangle((0, 0, W - 1, H - 1), 34, fill=0)
+        else:
+            md.ellipse((6, 6, W - 7, H - 7), fill=0)
+        im.paste(fill(fc), mask=mask)
+    if not text:
+        return
+    if frame == "polaroid":
+        _text_box(d, text, (x + 4, y + h + 4, x + w - 4, H - 6), fill(_ink(fc)), max_size=26, max_lines=2)
+        return
+    band_h = 46
+    y0 = y + (0 if position == "top" else h - band_h)
+    box = (x, y0, x + w - 1, y0 + band_h - 1)
+    if frame == "circle":                             # keep the band inside the round picture
+        shift = 14 if position == "top" else -14
+        box = (x + 40, y0 + shift, x + w - 41, y0 + band_h - 1 + shift)
+    inner = (box[0] + 8, box[1] + 3, box[2] - 8, box[3] - 3)
+    if style == "outline":
+        _text_box(d, text, inner, fill(WHITE), max_size=28, max_lines=2, stroke=2, stroke_fill=fill(BLACK))
+    else:
+        bg = BLACK if style == "dark" else WHITE
+        d.rectangle(box, fill=fill(bg))
+        _text_box(d, text, inner, fill(_ink(bg)), max_size=26, max_lines=2)
+
+
+def _options(frame, text, position, style):
+    return (frame if frame in FRAMES else "none", _clean(text, 120),
+            position if position in TEXT_POSITIONS else "bottom", style if style in TEXT_STYLES else "dark")
+
+
+def decorate(idx, frame="none", colour="white", text="", position="bottom", style="dark"):
+    """Draw a frame and text over a dithered photo (colour codes in, colour codes out).
+
+    Drawn after dithering so edges and letters stay crisp. With the polaroid frame the text goes in the strip below.
+    """
+    frame, text, position, style = _options(frame, text, position, style)
+    if frame == "none" and not text:
+        return idx
+    im = Image.frombytes("P", (W, H), bytes(idx))
+    im.putpalette(_PREVIEW_PALETTE)
+    _draw_decoration(im, CODE.__getitem__, frame, colour, text, position, style)
+    return bytearray(im.tobytes())
+
+
+def decorate_rgb(img, frame="none", colour="white", text="", position="bottom", style="dark"):
+    """Same as decorate() on an undithered RGB picture (quick previews)."""
+    frame, text, position, style = _options(frame, text, position, style)
+    img = img.copy()
+    _draw_decoration(img, lambda rgb: rgb, frame, colour, text, position, style)
+    return img
+
+
+def photo_picture(img, fit="cover", rot=0, kind="fs", frame="none", colour="white", text="", position="bottom",
+                  style="dark", fast=False, **edits):
+    """Photo with edits, frame and text -> colour codes, or with fast=True an undithered RGB preview."""
+    from .core import dither, prepare
+    x, y, w, h = photo_box(frame)
+    full = place(prepare(img, fit, rot, size=(w, h), fast=fast, **edits), frame, colour)
+    if fast:
+        return decorate_rgb(full, frame, colour, text, position, style)
+    return decorate(dither(full, kind), frame, colour, text, position, style)

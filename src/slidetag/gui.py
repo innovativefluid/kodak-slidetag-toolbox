@@ -1,8 +1,13 @@
-"""SlideTag Toolbox window: a slide mount with editing tools on the left, content and sending on the right."""
+"""SlideTag Toolbox window.
+
+Left: a slide mount showing exactly what the tag will show, with photo tools (adjust, text, frame) or the
+selected album position's actions under it. Right: Create a picture, or manage the album on the tag.
+"""
 import asyncio
 import os
 import queue
 import sys
+import tempfile
 import threading
 import tkinter as tk
 from datetime import date, timedelta
@@ -11,8 +16,10 @@ from tkinter import font as tkfont
 
 from PIL import Image, ImageTk
 
-from .content import COLOURS, app_icon, demo_image, render_nametag, render_qr
-from .core import Tag, clamp_pan, dither, normalize, open_image, prepare, preview
+from .album import AlbumStore
+from .content import (COLOURS, FRAME_COLOURS, app_icon, demo_image, photo_box, photo_picture, render_card,
+                      render_nametag, render_qr)
+from .core import SLOTS, Tag, clamp_pan, dither, open_image, preview
 
 APP_NAME = "SlideTag Toolbox"
 MAC, WINDOWS = sys.platform == "darwin", sys.platform == "win32"
@@ -22,6 +29,8 @@ ACCENT, ACCENT_HI, ON_ACCENT = "#f2a71b", "#ffc04a", "#1b1917"
 MOUNT, MOUNT_EDGE, INK, WINDOW = "#ece5d6", "#cfc5ae", "#7a705f", "#191715"
 GOOD, BAD = "#86c67f", "#ec7462"
 IMAGE_TYPES = ("jpg", "jpeg", "png", "webp", "avif", "gif", "bmp", "tif", "tiff")
+DESIGN_BESIDE = (930, 920)       # window size at 96 dpi with the controls beside the preview
+DESIGN_BELOW = (560, 1640)       # ... and with the controls below it (narrow screens)
 
 _scale = 1.0                     # UI scale for high-DPI screens, set once the window exists
 
@@ -86,6 +95,11 @@ class Choice(tk.Frame):
     def _mark(self):
         for v, b in self.buttons.items():
             b.select(v == self.value)
+
+    def set(self, value):
+        """Select without calling on_change."""
+        self.value = value
+        self._mark()
 
     def pick(self, value):
         if value != self.value:
@@ -188,7 +202,22 @@ def _platform_setup():
             pass
 
 
-def gui(address=None, self_test=False):
+def _dropped_paths(root, data):
+    """The file paths in a drop event's data (a Tcl list; some systems send file:// URIs)."""
+    from urllib.parse import unquote, urlparse
+    out = []
+    for item in root.tk.splitlist(data):
+        if item.startswith("file:"):
+            url = urlparse(item)
+            item = unquote(url.path)
+            if WINDOWS and len(item) > 2 and item[0] == "/" and item[2] == ":":
+                item = item[1:]
+        if os.path.isfile(item):
+            out.append(item)
+    return out
+
+
+def gui(address=None, self_test=False, store_dir=None):
     """Open the window. With self_test, exercise the interface without a tag and return 0 if all went well."""
     global _scale
     _platform_setup()
@@ -197,10 +226,21 @@ def gui(address=None, self_test=False):
     events = queue.Queue()
     tag = Tag(log=lambda m: events.put(("log", m)), address=address,
               progress=lambda d, t: events.put(("prog", d / t)))
-    state = {"img": None, "name": "", "rot": 0, "pan": (0.0, 0.0), "idx": None, "busy": False,
-             "photo": None, "log": False, "pending": None, "drag": None, "failure": None}
+    if self_test and store_dir is None:
+        store_dir = tempfile.mkdtemp(prefix="slidetag-selftest-")
+    store = AlbumStore(store_dir)
+    state = {"img": None, "name": "", "rot": 0, "pan": (0.0, 0.0), "idx": None, "create_idx": None, "busy": False,
+             "photo": None, "log": False, "pending": None, "drag": None, "failure": None, "view": "create",
+             "staged": {}, "selected": 1, "thumbs": {}, "dnd": False}
 
-    root = tk.Tk(className="slidetag-toolbox")
+    try:                                               # drag and drop needs the tkdnd mix-in on the root window
+        from tkinterdnd2 import TkinterDnD
+
+        class Root(tk.Tk, TkinterDnD.DnDWrapper):
+            pass
+    except Exception:
+        Root = tk.Tk
+    root = Root(className="slidetag-toolbox")
     root.title(APP_NAME)
     root.configure(bg=BG)
     # 96 dpi is the design size. macOS draws in points and scales by itself, so only text needs help there.
@@ -211,9 +251,9 @@ def gui(address=None, self_test=False):
         """How much of the design size (w x h at 96 dpi) fits on this screen, at most 1."""
         return min(1.0, screen_w / (w * dpi), (screen_h - 90 * dpi) / (h * dpi))
 
-    beside, below = room(940, 810), room(540, 1450)       # controls beside the preview, or below it
-    stacked = below > beside + 0.05                       # narrow / portrait screens
-    shrink = max(0.6, below if stacked else beside)       # small screens get a smaller window, not a cut-off one
+    beside, below = room(DESIGN_BESIDE[0], DESIGN_BESIDE[1]), room(DESIGN_BELOW[0], DESIGN_BELOW[1])
+    stacked = below > beside + 0.05                       # narrow / portrait screens: controls below
+    shrink = max(0.55, below if stacked else beside)      # small screens get a smaller window, not a cut-off one
     _scale = dpi * shrink
 
     def pt(n):
@@ -237,7 +277,40 @@ def gui(address=None, self_test=False):
         pass
     mod, mod_label = ("Command", "⌘") if MAC else ("Control", "Ctrl+")
 
-    # ================= left: slide mount + adjustments =================
+    def heading(parent, text, pady=(14, 6)):
+        tk.Label(parent, text=text, bg=BG, fg=MUTED, font=caps, anchor="w").pack(fill="x", pady=(px(pady[0]), px(pady[1])))
+
+    def note(parent, text, pady=(8, 0), width=None):
+        lab = tk.Label(parent, text=text, bg=BG, fg=MUTED, font=small, anchor="w", justify="left",
+                       wraplength=width or side_w)
+        lab.pack(fill="x", pady=(px(pady[0]), px(pady[1])))
+        return lab
+
+    def field_style():
+        return dict(bg=RAISED, fg=TEXT, insertbackground=TEXT, relief="flat", highlightthickness=1,
+                    highlightbackground=LINE, highlightcolor=ACCENT, selectbackground=ACCENT, selectforeground=ON_ACCENT)
+
+    def entry(parent, label, value="", pady=(0, 6)):
+        heading(parent, label, pady=pady)
+        var = tk.StringVar(value=value)
+        e = tk.Entry(parent, textvariable=var, width=1, disabledbackground=PANEL, disabledforeground=DIM, **field_style())
+        e.pack(fill="x", ipady=px(7))
+        var.trace_add("write", lambda *_: later())
+        return var, e
+
+    def columns(parent, *weights, pady=(0, 0)):
+        """A row of frames sharing the width by weight."""
+        r = tk.Frame(parent, bg=BG)
+        r.pack(fill="x", pady=(px(pady[0]), px(pady[1])))
+        cells = []
+        for i, w in enumerate(weights):
+            r.columnconfigure(i, weight=w, uniform=f"cols{id(r)}")
+            c = tk.Frame(r, bg=BG)
+            c.grid(row=0, column=i, sticky="new", padx=(0 if i == 0 else px(5), 0 if i == len(weights) - 1 else px(5)))
+            cells.append(c)
+        return cells
+
+    # ================= left: slide mount + tools =================
     left = tk.Frame(root, bg=BG)
     left.grid(row=0, column=0, padx=(px(24), px(12)), pady=(px(24), px(12)), sticky="n")
     mount = tk.Canvas(left, width=size, height=size, bg=BG, highlightthickness=0)
@@ -257,6 +330,8 @@ def gui(address=None, self_test=False):
                               justify="center")
     hint2 = mount.create_text(size / 2, size / 2 + px(4), text="", fill=MUTED, font=small, width=view - px(40),
                               justify="center", anchor="n")
+    tools = Stack(left)
+    tools.pack(fill="x", pady=(px(14), 0))
 
     # ================= right: content, sending =================
     side = tk.Frame(root, bg=BG)
@@ -265,72 +340,79 @@ def gui(address=None, self_test=False):
     else:
         side.grid(row=0, column=1, padx=(px(12), px(24)), pady=(px(24), px(12)), sticky="n")
     tk.Frame(side, bg=BG, width=side_w, height=0).pack()
+    tk.Label(side, text=APP_NAME, bg=BG, fg=TEXT, font=fonts["title"], anchor="w").pack(fill="x")
+    tk.Label(side, text="Photos for your keychain, straight over Bluetooth.", bg=BG, fg=MUTED,
+             font=small, anchor="w").pack(fill="x")
 
-    def heading(parent, text, pady=(14, 6)):
-        tk.Label(parent, text=text, bg=BG, fg=MUTED, font=caps, anchor="w").pack(fill="x", pady=(px(pady[0]), px(pady[1])))
-
-    def note(parent, text, pady=(8, 0)):
-        tk.Label(parent, text=text, bg=BG, fg=MUTED, font=small, anchor="w", justify="left",
-                 wraplength=side_w).pack(fill="x", pady=(px(pady[0]), px(pady[1])))
-
-    def entry(parent, label, value="", pady=(0, 6)):
-        heading(parent, label, pady=pady)
-        var = tk.StringVar(value=value)
-        e = tk.Entry(parent, textvariable=var, width=1, bg=RAISED, fg=TEXT, insertbackground=TEXT, relief="flat",
-                     highlightthickness=1, highlightbackground=LINE, highlightcolor=ACCENT,
-                     disabledbackground=PANEL, disabledforeground=DIM, selectbackground=ACCENT, selectforeground=ON_ACCENT)
-        e.pack(fill="x", ipady=px(7))
-        var.trace_add("write", lambda *_: later())
-        return var, e
-
-    # ----- drawing the preview -----
+    # ================= drawing the preview =================
     def edits():
         return dict(zoom=zoom.value / 100, pan=state["pan"], brightness=bright.value,
                     contrast=contr.value, saturation=satur.value)
 
+    def look():
+        return dict(frame=frame.value, colour=frame_colour.value, text=photo_text.get().strip(),
+                    position=text_pos.value, style=text_style.value)
+
+    def card_body():
+        return card_text.get("1.0", "end-1c")
+
     def compose(fast):
-        """-> (240x240 image, dither kind), or (None, (headline, detail)) when there is nothing to show."""
-        kind = content.value
+        """-> ('rgb' | 'idx', picture), or (None, (headline, detail)) when there is nothing to show."""
+        kind = show_kind.value
         if kind == "photo":
             if state["img"] is None:
-                return None, ("Choose a photo", f"tap here, or press {mod_label}O")
-            return prepare(state["img"], fit.value, state["rot"], fast=fast, **edits()), style.value
+                return None, ("Choose a photo", f"tap here, drop one, or press {mod_label}O")
+            pic = photo_picture(state["img"], fit.value, state["rot"], style.value, fast=fast, **look(), **edits())
+            return ("rgb" if fast else "idx"), pic
         if kind == "qr":
             text = qr_text.get().strip()
             if not text:
                 return None, ("QR code", "type a link or some text")
-            return render_qr(text, qr_caption.get().strip()), "none"
+            return "idx", dither(render_qr(text, qr_caption.get().strip()), "none")
+        if kind == "card":
+            if not card_title.get().strip() and not card_body().strip():
+                return None, ("Text card", "type a title or some text.\n'- ' makes a bullet, '[ ]' a check box, '[x]' a ticked one")
+            return "idx", dither(render_card(card_title.get(), card_body(), card_colour.value), "none")
         name = tag_name.get().strip()
         if not name:
             return None, ("Name tag", "type a name")
-        return render_nametag(name, tag_top.get().strip(), tag_line.get().strip(), tag_colour.value), "none"
+        return "idx", dither(render_nametag(name, tag_top.get().strip(), tag_line.get().strip(), tag_colour.value), "none")
+
+    def show_picture(shown, fast=False):
+        state["photo"] = ImageTk.PhotoImage(shown.resize((view, view), Image.BILINEAR if fast else Image.NEAREST))
+        mount.itemconfig(picture, image=state["photo"])
+        mount.itemconfig(hint1, text="")
+        mount.itemconfig(hint2, text="")
+
+    def show_hint(title, detail):
+        mount.itemconfig(picture, image="")
+        mount.itemconfig(hint1, text=title)
+        mount.itemconfig(hint2, text=detail)
 
     def render(fast=False):
         if state["pending"]:
             root.after_cancel(state["pending"])
             state["pending"] = None
+        if state["view"] == "album":
+            return render_album()
         try:
-            img, extra = compose(fast)
+            kind, pic = compose(fast)
         except ValueError as e:
-            img, extra = None, ("Can't draw that", str(e))
-        if img is None:
+            kind, pic = None, ("Can't draw that", str(e))
+        if kind is None:
             state["idx"] = None
-            mount.itemconfig(picture, image="")
-            mount.itemconfig(hint1, text=extra[0])
-            mount.itemconfig(hint2, text=extra[1])
+            show_hint(*pic)
+        elif kind == "rgb":                            # cheap look while dragging; exact colours follow
+            show_picture(pic, fast=True)
+            state["pending"] = root.after(160, render)
         else:
-            if fast:                                   # cheap look while dragging; exact colours follow
-                shown = img
-                state["pending"] = root.after(160, render)
-            else:
-                state["idx"] = dither(img, extra)
-                shown = preview(state["idx"])
-            state["photo"] = ImageTk.PhotoImage(shown.resize((view, view), Image.BILINEAR if fast else Image.NEAREST))
-            mount.itemconfig(picture, image=state["photo"])
-            mount.itemconfig(hint1, text="")
-            mount.itemconfig(hint2, text="")
-        label = {"photo": state["name"] or "NO PHOTO", "qr": "QR CODE", "nametag": "NAME TAG"}[content.value]
+            state["idx"] = pic
+            show_picture(preview(pic))
+        state["create_idx"] = state["idx"]
+        label = {"photo": state["name"] or "NO PHOTO", "qr": "QR CODE", "nametag": "NAME TAG",
+                 "card": "TEXT CARD"}[show_kind.value]
         mount.itemconfig(mount_note, text=(label if len(label) <= 32 else label[:29] + "…").upper())
+        how_changed(redraw=False)
         refresh()
 
     def later(ms=250):
@@ -339,33 +421,45 @@ def gui(address=None, self_test=False):
             root.after_cancel(state["pending"])
         state["pending"] = root.after(ms, render)
 
+    def photo_area():
+        return photo_box(frame.value)[2:]
+
     def adjusted():
-        state["pan"] = (clamp_pan(state["img"], fit.value, state["rot"], zoom.value / 100, state["pan"])
+        state["pan"] = (clamp_pan(state["img"], fit.value, state["rot"], zoom.value / 100, state["pan"], photo_area())
                         if state["img"] else (0.0, 0.0))
         render(fast=True)
 
-    # ----- photo actions -----
+    # ================= photo actions =================
+    def image_patterns():
+        return tuple(f"*.{e}" for e in IMAGE_TYPES) + tuple(f"*.{e.upper()}" for e in IMAGE_TYPES)
+
     def set_photo(img, name):
         state["img"], state["name"], state["rot"] = img, name, 0
         reset(redraw=False)
-        if content.value != "photo":
-            content.pick("photo")
+        if state["view"] != "create":
+            view_switch.pick("create")
+        if show_kind.value != "photo":
+            show_kind.pick("photo")
         else:
             render()
+
+    def load_photo(path):
+        try:
+            img = open_image(path)
+        except Exception as e:
+            return say(f"Could not read {os.path.basename(path)}: {e}", BAD)
+        set_photo(img, os.path.basename(path))
+        say("Drag the picture to move it, scroll or use Zoom to crop.", MUTED)
 
     def open_photo(*_):
         if state["busy"]:
             return
-        patterns = tuple(f"*.{e}" for e in IMAGE_TYPES) + tuple(f"*.{e.upper()}" for e in IMAGE_TYPES)
-        path = filedialog.askopenfilename(title="Choose a photo", filetypes=[("Images", patterns), ("All files", "*")])
-        if not path:
-            return
-        try:
-            img = open_image(path)
-        except Exception as e:
-            return say(f"Could not read that file: {e}", BAD)
-        set_photo(img, os.path.basename(path))
-        say("Drag the picture to move it, scroll or use Zoom to crop.", MUTED)
+        if state["view"] == "album":
+            return add_photos_dialog()
+        path = filedialog.askopenfilename(title="Choose a photo", filetypes=[("Images", image_patterns()),
+                                                                              ("All files", "*")])
+        if path:
+            load_photo(path)
 
     def rotate(*_):
         if editable():
@@ -380,7 +474,8 @@ def gui(address=None, self_test=False):
             render()
 
     def editable():
-        return content.value == "photo" and state["img"] is not None and not state["busy"]
+        return (state["view"] == "create" and show_kind.value == "photo" and state["img"] is not None
+                and not state["busy"])
 
     def press(e):
         state["drag"] = (e.x, e.y, state["pan"], False)
@@ -398,17 +493,29 @@ def gui(address=None, self_test=False):
     def release(e):
         moved = state["drag"] and state["drag"][3]
         state["drag"] = None
-        if not moved and content.value == "photo" and state["img"] is None:
+        if moved or state["busy"]:
+            return
+        if state["view"] == "create" and show_kind.value == "photo" and state["img"] is None:
             open_photo()
+        elif state["view"] == "album" and current_album_picture() is None:
+            add_photos_dialog()
 
     def wheel(e):
         if editable():
             up = e.num == 4 or getattr(e, "delta", 0) > 0
             zoom.set(zoom.value + (15 if up else -15))
 
-    # ----- adjustments under the mount -----
-    adjust = tk.Frame(left, bg=BG)
-    adjust.pack(fill="x", pady=(px(14), 0))
+    # ================= left tools: photo (adjust / text / frame) =================
+    p = tools.page("create")
+    tab = Choice(p, [("Adjust", "adjust"), ("Text", "text"), ("Frame", "frame")], lambda: tabs.show(tab.value),
+                 pady=7)
+    tab.pack(fill="x")
+    tabs = Stack(p)
+    tabs.pack(fill="x", pady=(px(12), 0))
+
+    t = tabs.page("adjust")
+    adjust = tk.Frame(t, bg=BG)
+    adjust.pack(fill="x")
     adjust.columnconfigure(0, weight=1, uniform="adj")
     adjust.columnconfigure(1, weight=1, uniform="adj")
 
@@ -422,23 +529,74 @@ def gui(address=None, self_test=False):
     for i, s in enumerate((zoom, bright, contr, satur)):
         s.grid(row=i // 2, column=i % 2, sticky="ew", padx=(0, px(10)) if i % 2 == 0 else (px(10), 0), pady=(0, px(12)))
 
-    # ----- header + content chooser -----
-    tk.Label(side, text=APP_NAME, bg=BG, fg=TEXT, font=fonts["title"], anchor="w").pack(fill="x")
-    tk.Label(side, text="Photos for your keychain, straight over Bluetooth.", bg=BG, fg=MUTED,
-             font=small, anchor="w").pack(fill="x")
+    t = tabs.page("text")
+    photo_text, e_photo_text = entry(t, "TEXT ON THE PHOTO")
+    c1, c2 = columns(t, 2, 3, pady=(4, 0))
+    heading(c1, "WHERE")
+    text_pos = Choice(c1, [("Top", "top"), ("Bottom", "bottom")], lambda: render(), padx=0)
+    text_pos.set("bottom")
+    text_pos.pack(fill="x")
+    heading(c2, "STYLE")
+    text_style = Choice(c2, [("Dark", "dark"), ("Light", "light"), ("Outline", "outline")], lambda: render(), padx=0)
+    text_style.pack(fill="x")
 
-    def content_changed():
-        pages.show(content.value)
+    t = tabs.page("frame")
+    heading(t, "FRAME", pady=(0, 6))
+    frame = Choice(t, [("None", "none"), ("Border", "border"), ("Polaroid", "polaroid"), ("Rounded", "rounded"),
+                       ("Circle", "circle")], adjusted, padx=0)
+    frame.pack(fill="x")
+    heading(t, "FRAME COLOUR")
+    frame_colour = Choice(t, [(k.capitalize(), k) for k in FRAME_COLOURS], lambda: render(), padx=0)
+    frame_colour.pack(fill="x")
+    tabs.show("adjust")
+
+    # ================= left tools: album position actions =================
+    p = tools.page("album")
+    slot_title = tk.Label(p, text="", bg=BG, fg=TEXT, font=bold, anchor="w")
+    slot_title.pack(fill="x")
+    slot_state = note(p, "", pady=(2, 0), width=size)
+    r1, r2 = columns(p, 1, 1, pady=(12, 0))
+    b_add = Button(r1, "Add photos…", lambda: add_photos_dialog())
+    b_add.pack(fill="x")
+    b_use = Button(r2, "Use picture from Create", lambda: use_current())
+    b_use.pack(fill="x")
+    r1, r2 = columns(p, 1, 1, pady=(4, 0))
+    b_unstage = Button(r1, "Remove from list", lambda: unstage())
+    b_unstage.pack(fill="x")
+    b_delete = Button(r2, "Delete from tag…", lambda: delete_slot())
+    b_delete.pack(fill="x")
+    note(p, "New photos fill the album from the selected position on. Drop photos anywhere on the window to add them.",
+         pady=(10, 0), width=size)
+
+    # ================= right: Create / Album =================
+    def view_changed():
+        state["view"] = view_switch.value
+        views.show(state["view"])
+        tools.show(state["view"])
         render()
 
-    heading(side, "SHOW")
-    content = Choice(side, [("Photo", "photo"), ("QR code", "qr"), ("Name tag", "nametag")], content_changed)
-    content.pack(fill="x")
-    pages = Stack(side)
+    heading(side, "WORK ON")
+    view_switch = Choice(side, [("Create a picture", "create"), ("Album on the tag", "album")], view_changed)
+    view_switch.pack(fill="x")
+    views = Stack(side)
+    views.pack(fill="x")
+
+    # ----- create: what to show -----
+    cv = views.page("create")
+
+    def content_changed():
+        pages.show(show_kind.value)
+        render()
+
+    heading(cv, "SHOW")
+    show_kind = Choice(cv, [("Photo", "photo"), ("QR code", "qr"), ("Name tag", "nametag"), ("Text card", "card")],
+                       content_changed, padx=0)
+    show_kind.pack(fill="x")
+    pages = Stack(cv)
     pages.pack(fill="x", pady=(px(10), 0))
 
-    p = pages.page("photo")
-    r = tk.Frame(p, bg=BG)
+    pg = pages.page("photo")
+    r = tk.Frame(pg, bg=BG)
     r.pack(fill="x")
     b_open = Button(r, "Choose photo…", open_photo)
     b_open.pack(side="left", fill="x", expand=True, padx=(0, px(2)))
@@ -446,41 +604,53 @@ def gui(address=None, self_test=False):
     b_rot.pack(side="left", fill="x", expand=True, padx=(0, px(2)))
     b_reset = Button(r, "Reset", reset)
     b_reset.pack(side="left", fill="x", expand=True)
-    heading(p, "FRAMING")
-    fit = Choice(p, [("Fill", "cover"), ("Fit with bars", "contain")], adjusted)
+    heading(pg, "FRAMING")
+    fit = Choice(pg, [("Fill", "cover"), ("Fit with bars", "contain")], adjusted)
     fit.pack(fill="x")
-    heading(p, "COLOUR")
-    style = Choice(p, [("Natural", "fs"), ("Contrast", "atk"), ("Flat", "none")], lambda: render())
+    heading(pg, "COLOUR")
+    style = Choice(pg, [("Natural", "fs"), ("Contrast", "atk"), ("Flat", "none")], lambda: render())
     style.pack(fill="x")
 
-    p = pages.page("qr")
-    qr_text, _ = entry(p, "LINK OR TEXT")
-    qr_caption, _ = entry(p, "CAPTION (OPTIONAL)", pady=(14, 6))
-    note(p, "Short links scan best. The code is drawn in pure black and white.")
+    pg = pages.page("qr")
+    qr_text, _ = entry(pg, "LINK OR TEXT")
+    qr_caption, _ = entry(pg, "CAPTION (OPTIONAL)", pady=(14, 6))
+    note(pg, "Short links scan best. The code is drawn in pure black and white.")
 
-    p = pages.page("nametag")
-    tag_name, _ = entry(p, "NAME")
-    r = tk.Frame(p, bg=BG)
-    r.pack(fill="x", pady=(px(10), 0))
-    r.columnconfigure(0, weight=1, uniform="tag")
-    r.columnconfigure(1, weight=1, uniform="tag")
-    c = tk.Frame(r, bg=BG)
-    c.grid(row=0, column=0, sticky="ew", padx=(0, px(4)))
-    tag_top, _ = entry(c, "TOP LINE", "HELLO, MY NAME IS")
-    c = tk.Frame(r, bg=BG)
-    c.grid(row=0, column=1, sticky="ew", padx=(px(4), 0))
-    tag_line, _ = entry(c, "BOTTOM LINE")
-    heading(p, "COLOUR")
-    tag_colour = Choice(p, [(k.capitalize(), k) for k in COLOURS], lambda: render(), padx=0)
+    pg = pages.page("nametag")
+    tag_name, _ = entry(pg, "NAME")
+    c1, c2 = columns(pg, 1, 1, pady=(10, 0))
+    tag_top, _ = entry(c1, "TOP LINE", "HELLO, MY NAME IS")
+    tag_line, _ = entry(c2, "BOTTOM LINE")
+    heading(pg, "COLOUR")
+    tag_colour = Choice(pg, [(k.capitalize(), k) for k in COLOURS], lambda: render(), padx=0)
     tag_colour.pack(fill="x")
 
-    # ----- how to send -----
-    def how_changed():
+    pg = pages.page("card")
+    card_title, _ = entry(pg, "TITLE (OPTIONAL)")
+    heading(pg, "TEXT", pady=(10, 6))
+    card_text = tk.Text(pg, height=3, width=1, wrap="word", font=base, padx=px(6), pady=px(5), undo=True,
+                        **field_style())
+    card_text.pack(fill="x")
+
+    def card_edited(_=None):
+        if card_text.edit_modified():
+            card_text.edit_modified(False)
+            later()
+
+    card_text.bind("<<Modified>>", card_edited)
+    heading(pg, "COLOUR")
+    card_colour = Choice(pg, [(k.capitalize(), k) for k in COLOURS], lambda: render(), padx=0)
+    card_colour.set("blue")
+    card_colour.pack(fill="x")
+
+    # ----- create: how to send -----
+    def how_changed(redraw=True):
         ways.show(how.value)
         b_send.config(text={"now": "Show on tag", "album": f"Save to position {slot.value}",
                             "countdown": "Start countdown", "calendar": "Show calendar"}[how.value])
-        mount.itemconfig(mount_pos, text={"now": "SHOW NOW", "album": f"POSITION {slot.value:02d}",
-                                          "countdown": "COUNTDOWN", "calendar": "CALENDAR"}[how.value])
+        if state["view"] == "create":
+            mount.itemconfig(mount_pos, text={"now": "SHOW NOW", "album": f"POSITION {slot.value:02d}",
+                                              "countdown": "COUNTDOWN", "calendar": "CALENDAR"}[how.value])
 
     def target_day():
         try:
@@ -498,42 +668,229 @@ def gui(address=None, self_test=False):
             n = (day - date.today()).days
             cd_hint.config(text=f"{day:%A, %d %B %Y}: {n} day{'s' if n != 1 else ''} to go.", fg=MUTED)
 
-    heading(side, "SEND AS")
-    how = Choice(side, [("Now", "now"), ("Album", "album"), ("Countdown", "countdown"), ("Calendar", "calendar")],
+    heading(cv, "SEND AS")
+    how = Choice(cv, [("Now", "now"), ("Album", "album"), ("Countdown", "countdown"), ("Calendar", "calendar")],
                  how_changed, padx=0)
     how.pack(fill="x")
-    ways = Stack(side)
+    ways = Stack(cv)
     ways.pack(fill="x", pady=(px(10), 0))
     note(ways.page("now"), "Shows it straight away. It is not kept in the tag's album.", pady=(0, 0))
-    p = ways.page("album")
-    slot = Choice(p, [(str(i), i) for i in range(1, 13)], how_changed, columns=6, padx=0, pady=8)
+    w = ways.page("album")
+    slot = Choice(w, [(str(i), i) for i in SLOTS], how_changed, columns=6, padx=0, pady=8)
     slot.pack(fill="x")
-    note(p, "Keeps it in one of the tag's 12 album positions.", pady=(6, 0))
-    p = ways.page("countdown")
-    r = tk.Frame(p, bg=BG)
-    r.pack(fill="x")
-    r.columnconfigure(0, weight=2, uniform="cd")
-    r.columnconfigure(1, weight=3, uniform="cd")
-    c = tk.Frame(r, bg=BG)
-    c.grid(row=0, column=0, sticky="ew", padx=(0, px(8)))
-    cd_date, _ = entry(c, "DAY")
-    c = tk.Frame(r, bg=BG)
-    c.grid(row=0, column=1, sticky="ew")
-    heading(c, "NUMBER STYLE", pady=(0, 6))
-    cd_style = Choice(c, [(str(i), i) for i in range(1, 7)], lambda: None, padx=0, pady=9)
+    note(w, "Keeps it in one of the tag's 12 album positions.", pady=(6, 0))
+    w = ways.page("countdown")
+    c1, c2 = columns(w, 2, 3)
+    cd_date, _ = entry(c1, "DAY")
+    heading(c2, "NUMBER STYLE", pady=(0, 6))
+    cd_style = Choice(c2, [(str(i), i) for i in range(1, 7)], lambda: None, padx=0, pady=9)
     cd_style.pack(fill="x")
-    cd_hint = tk.Label(p, text="", bg=BG, fg=MUTED, font=small, anchor="w", justify="left", wraplength=side_w)
-    cd_hint.pack(fill="x", pady=(px(8), 0))
+    cd_hint = note(w, "")
     cd_date.trace_add("write", date_changed)
     cd_date.set((date.today() + timedelta(days=30)).isoformat())
-    p = ways.page("calendar")
-    heading(p, "DATE STYLE", pady=(0, 6))
-    cal_style = Choice(p, [(str(i), i) for i in range(1, 7)], lambda: None, padx=0, pady=9)
+    w = ways.page("calendar")
+    heading(w, "DATE STYLE", pady=(0, 6))
+    cal_style = Choice(w, [(str(i), i) for i in range(1, 7)], lambda: None, padx=0, pady=9)
     cal_style.pack(fill="x")
-    note(p, "The tag draws today's date over your picture.")
+    note(w, "The tag draws today's date over your picture.")
 
-    # ----- sending -----
-    def run(name, make):
+    # ----- album view -----
+    av = views.page("album")
+    heading(av, "ALBUM POSITIONS")
+    grid = tk.Frame(av, bg=BG)
+    grid.pack(fill="x")
+    gap = px(4)
+    cell = (side_w - 3 * gap) // 4
+    cells = {}
+    for i, s in enumerate(SLOTS):
+        cv_ = tk.Canvas(grid, width=cell, height=cell, bg=RAISED, highlightthickness=0, cursor="hand2")
+        cv_.grid(row=i // 4, column=i % 4, padx=(0 if i % 4 == 0 else gap, 0), pady=(0, gap))
+        cv_.bind("<ButtonRelease-1>", lambda e, s=s: select_slot(s))
+        cells[s] = cv_
+    note(av, "What this app last saved there. NEW: not sent yet.", pady=(2, 0))
+
+    def play_changed():
+        plays.show(play.value)
+        refresh()
+
+    heading(av, "THE TAG SHOWS THEM")
+    play = Choice(av, [("In order", "order"), ("Random", "random"), ("Slideshow", "slideshow")], play_changed)
+    play.pack(fill="x")
+    plays = Stack(av)
+    plays.pack(fill="x", pady=(px(8), 0))
+    note(plays.page("order"), "Each press of the tag's button shows the next picture.", pady=(0, 0))
+    note(plays.page("random"), "Each press of the tag's button shows a random picture.", pady=(0, 0))
+    w = plays.page("slideshow")
+    days = Choice(w, [(f"{d}", d) for d in (1, 2, 3, 5, 7, 14, 30)], lambda: days_note.config(
+        text=f"Moves on to the next picture at midnight every {'day' if days.value == 1 else f'{days.value} days'}."),
+        padx=0, pady=7)
+    days.pack(fill="x")
+    days_note = note(w, "Moves on to the next picture at midnight every day.", pady=(6, 0))
+    wipe = Button(av, "Delete everything else on the tag first", lambda: (wipe.select(not wipe.selected), refresh()),
+                  kind="toggle", pady=8)
+    wipe.pack(fill="x", pady=(px(8), 0))
+
+    # ----- send button + tag tools (both views) -----
+    def send_label():
+        if state["view"] == "album":
+            n = len(state["staged"])
+            word = "slideshow" if play.value == "slideshow" else "album"
+            return f"Send {n} new picture{'s' if n != 1 else ''} as {word}" if n else "Add photos to send"
+        return b_send.cget("text")
+
+    b_send = Button(side, "Show on tag", lambda: send(), kind="primary", font=bold, pady=14)
+    b_send.pack(fill="x", pady=(px(14), 0))
+    heading(side, "TAG")
+    r = tk.Frame(side, bg=BG)
+    r.pack(fill="x")
+    b_beep = Button(r, "Beep", lambda: run("Beep", tag.beep))
+    b_beep.pack(side="left", fill="x", expand=True, padx=(0, px(2)))
+    b_clear = Button(r, "Clear screen", lambda: run("Clearing screen", tag.clear))
+    b_clear.pack(side="left", fill="x", expand=True, padx=(0, px(2)))
+    b_wipe_all = Button(r, "Delete all…", lambda: delete_all())
+    b_wipe_all.pack(side="left", fill="x", expand=True)
+
+    # ================= album logic =================
+    def current_album_picture(slot_no=None):
+        s = slot_no or state["selected"]
+        staged = state["staged"].get(s)
+        return staged[0] if staged else store.get(s)
+
+    def draw_cell(s):
+        c = cells[s]
+        c.delete("all")
+        idx = current_album_picture(s)
+        staged = s in state["staged"]
+        if idx is not None:
+            state["thumbs"][s] = ImageTk.PhotoImage(preview(idx).resize((cell, cell), Image.LANCZOS))
+            c.create_image(0, 0, image=state["thumbs"][s], anchor="nw")
+        else:
+            state["thumbs"].pop(s, None)
+        badge = px(18)
+        c.create_rectangle(0, 0, badge, badge, fill=ACCENT if staged else PANEL, outline="")
+        c.create_text(badge / 2, badge / 2, text=str(s), fill=ON_ACCENT if staged else TEXT, font=caps)
+        if staged:
+            c.create_rectangle(cell - px(30), cell - px(16), cell, cell, fill=ACCENT, outline="")
+            c.create_text(cell - px(4), cell - px(3), text="NEW", anchor="se", fill=ON_ACCENT, font=caps)
+        if s == state["selected"]:
+            t = px(3)
+            c.create_rectangle(t / 2, t / 2, cell - t / 2, cell - t / 2, outline=ACCENT, width=t)
+
+    def draw_grid():
+        for s in SLOTS:
+            draw_cell(s)
+
+    def render_album():
+        s = state["selected"]
+        idx = current_album_picture(s)
+        if idx is None:
+            show_hint(f"Position {s} is empty", "add photos, drop them here, or use the picture from Create")
+        else:
+            show_picture(preview(idx))
+        where = "NOT SENT YET" if s in state["staged"] else "ON THE TAG" if store.get(s) is not None else "EMPTY"
+        name = state["staged"][s][1] if s in state["staged"] else ""
+        mount.itemconfig(mount_note, text=(name[:28] + "…" if len(name) > 29 else name).upper() or f"POSITION {s:02d}")
+        mount.itemconfig(mount_pos, text=where)
+        slot_title.config(text=f"Position {s}")
+        slot_state.config(text={"NOT SENT YET": "A new picture, sent with the next album or slideshow.",
+                                "ON THE TAG": "Saved on the tag, as far as this app knows.",
+                                "EMPTY": "Nothing saved here, as far as this app knows."}[where])
+        draw_grid()
+        refresh()
+
+    def select_slot(s):
+        if not state["busy"]:
+            state["selected"] = s
+            render_album()
+
+    def stage(items):
+        """items: [(idx, name)] -> placed from the selected position on, skipping new pictures already there."""
+        free = [s for s in SLOTS if s >= state["selected"] and s not in state["staged"]]
+        placed = 0
+        for (idx, name), s in zip(items, free):
+            state["staged"][s] = (idx, name)
+            placed += 1
+        if view_switch.value != "album":
+            view_switch.pick("album")
+        render_album()
+        left_over = len(items) - placed
+        if left_over:
+            say(f"{placed} added. {left_over} did not fit: pick an earlier position or remove some first.", BAD)
+        else:
+            say(f"{placed} photo{'s' if placed != 1 else ''} added. Send them when you're ready.", MUTED)
+
+    def add_photos(paths):
+        items = []
+        for i, path in enumerate(paths[:12]):
+            status.config(text=f"Preparing {i + 1} of {min(len(paths), 12)}…")
+            root.update_idletasks()
+            try:
+                items.append((photo_picture(open_image(path), fit.value, 0, style.value), os.path.basename(path)))
+            except Exception as e:
+                say(f"Could not read {os.path.basename(path)}: {e}", BAD)
+        if items:
+            stage(items)
+
+    def add_photos_dialog():
+        if state["busy"]:
+            return
+        paths = filedialog.askopenfilenames(title="Add photos to the album",
+                                            filetypes=[("Images", image_patterns()), ("All files", "*")])
+        if paths:
+            add_photos(list(root.tk.splitlist(paths)) if isinstance(paths, str) else list(paths))
+
+    def use_current():
+        idx = state["create_idx"]
+        if idx is not None:
+            label = {"photo": state["name"] or "photo", "qr": "QR code", "nametag": "name tag",
+                     "card": "text card"}[show_kind.value]
+            state["staged"][state["selected"]] = (bytearray(idx), label)
+            render_album()
+
+    def unstage():
+        state["staged"].pop(state["selected"], None)
+        render_album()
+
+    def confirm(question):
+        if self_test:
+            return False
+        from tkinter import messagebox
+        return messagebox.askyesno(APP_NAME, question, parent=root)
+
+    def delete_slot():
+        s = state["selected"]
+        if confirm(f"Delete the picture in position {s} from the tag?"):
+            run(f"Deleting position {s}", lambda: tag.delete(s), after=lambda: (store.clear(s), render_album()))
+
+    def delete_all():
+        if confirm("Delete every saved picture from the tag?"):
+            run("Deleting all saved pictures", tag.delete_all, after=lambda: (store.clear_all(), render()))
+
+    def send_album():
+        items = sorted((s, bytearray(v[0])) for s, v in state["staged"].items())
+        if not items:
+            return
+        wiping, mode = wipe.selected, play.value
+        n_days = days.value
+
+        def make():
+            if mode == "slideshow":
+                return tag.slideshow(items, n_days, wiping)
+            return tag.album(items, wiping, random=mode == "random")
+
+        def after():
+            if wiping:
+                store.clear_all()
+            for s, idx in items:
+                store.set(s, idx)
+                state["staged"].pop(s, None)
+            render()
+
+        word = "slideshow" if mode == "slideshow" else "album"
+        run(f"Sending {len(items)} picture{'s' if len(items) != 1 else ''} as {word}", make, after=after)
+
+    # ================= sending =================
+    def run(name, make, after=None):
         if state["busy"]:
             return
         state["busy"] = True
@@ -545,14 +902,16 @@ def gui(address=None, self_test=False):
             try:
                 await tag.connect()
                 await make()
-                events.put(("done", (f"{name}: done", GOOD)))
+                events.put(("done", (f"{name}: done", GOOD, after)))
             except Exception as e:
-                events.put(("done", (f"{name} failed. {e}", BAD)))
+                events.put(("done", (f"{name} failed. {e}", BAD, None)))
         asyncio.run_coroutine_threadsafe(job(), loop)
 
     def send(*_):
         if state["busy"]:
             return
+        if state["view"] == "album":
+            return send_album()
         if state["pending"]:
             render()                                   # make sure the exact picture is what goes out
         idx, way = state["idx"], how.value
@@ -562,7 +921,7 @@ def gui(address=None, self_test=False):
             run("Showing on tag", lambda: tag.show(idx))
         elif way == "album":
             pos = slot.value
-            run(f"Saving to position {pos}", lambda: tag.save(idx, pos))
+            run(f"Saving to position {pos}", lambda: tag.save(idx, pos), after=lambda: store.set(pos, idx))
         elif way == "countdown":
             day, layout = target_day(), cd_style.value
             if day is None or day <= date.today():
@@ -572,15 +931,28 @@ def gui(address=None, self_test=False):
             layout = cal_style.value
             run("Showing calendar", lambda: tag.calendar(idx, layout))
 
-    b_send = Button(side, "Show on tag", send, kind="primary", font=bold, pady=14)
-    b_send.pack(fill="x", pady=(px(14), 0))
-    heading(side, "TAG")
-    r = tk.Frame(side, bg=BG)
-    r.pack(fill="x")
-    b_beep = Button(r, "Beep", lambda: run("Beep", tag.beep))
-    b_beep.pack(side="left", fill="x", expand=True, padx=(0, px(2)))
-    b_clear = Button(r, "Clear screen", lambda: run("Clearing screen", tag.clear))
-    b_clear.pack(side="left", fill="x", expand=True)
+    # ================= drag and drop =================
+    def on_drop(event):
+        paths = [p for p in _dropped_paths(root, event.data) if not os.path.isdir(p)]
+        if not paths or state["busy"]:
+            if not paths:
+                say("Nothing to open there. Drop picture files.", BAD)
+            return getattr(event, "action", "copy")
+        if state["view"] == "album" or len(paths) > 1:
+            add_photos(paths)
+        else:
+            load_photo(paths[0])
+        return getattr(event, "action", "copy")
+
+    def enable_drop():
+        try:
+            from tkinterdnd2 import DND_FILES, TkinterDnD
+            TkinterDnD._require(root)
+            root.drop_target_register(DND_FILES)
+            root.dnd_bind("<<Drop>>", on_drop)
+            state["dnd"] = True
+        except Exception as e:                         # the app works without it
+            state["dnd_error"] = repr(e)
 
     # ================= status bar =================
     foot = tk.Frame(root, bg=PANEL)
@@ -594,7 +966,7 @@ def gui(address=None, self_test=False):
     dot = tk.Canvas(line, width=px(10), height=px(10), bg=PANEL, highlightthickness=0)
     dot.pack(side="left", padx=(0, px(10)))
     lamp = dot.create_oval(px(1), px(1), px(9), px(9), fill=MUTED, outline="")
-    status = tk.Label(line, text="Choose a photo to begin.", bg=PANEL, fg=TEXT, anchor="w", justify="left",
+    status = tk.Label(line, text="Choose a photo, or make a QR code, name tag or text card.", bg=PANEL, fg=TEXT, anchor="w", justify="left",
                       wraplength=px(620))
     status.pack(side="left", fill="x", expand=True)
     details = tk.Label(line, text="Details ▸", bg=PANEL, fg=MUTED, font=small, cursor="hand2")
@@ -625,17 +997,33 @@ def gui(address=None, self_test=False):
 
     def refresh():
         idle, can_edit = not state["busy"], editable()
-        ready = idle and (state["idx"] is not None or state["pending"] is not None)
-        b_send.enable(ready)
-        for b in (b_open, b_beep, b_clear):
+        album = state["view"] == "album"
+        s = state["selected"]
+        if album:
+            b_send.config(text=send_label())
+            b_send.enable(idle and bool(state["staged"]))
+        else:
+            b_send.enable(idle and (state["idx"] is not None or state["pending"] is not None))
+        for b in (b_open, b_beep, b_clear, b_wipe_all, b_add, wipe):
             b.enable(idle)
+        b_use.enable(idle and state["create_idx"] is not None)
+        b_unstage.enable(idle and s in state["staged"])
+        b_delete.enable(idle and store.get(s) is not None)
         for b in (b_rot, b_reset):
             b.enable(can_edit)
-        for s in (zoom, bright, contr, satur):
-            s.enable(can_edit)
-        for ch in (content, fit, style, tag_colour, how, slot, cd_style, cal_style):
+        for sl in (zoom, bright, contr, satur):
+            sl.enable(can_edit)
+        photo_tools = idle and show_kind.value == "photo" and state["img"] is not None
+        for ch in (tab, text_pos, text_style, frame, frame_colour):
+            ch.enable(photo_tools)
+        e_photo_text.config(state="normal" if photo_tools else "disabled")
+        for ch in (view_switch, show_kind, fit, style, tag_colour, card_colour, how, slot, cd_style, cal_style,
+                   play, days):
             ch.enable(idle)
-        mount.config(cursor="fleur" if can_edit else "hand2" if content.value == "photo" and idle else "arrow")
+        if album:
+            mount.config(cursor="hand2" if idle and current_album_picture() is None else "arrow")
+        else:
+            mount.config(cursor="fleur" if can_edit else "hand2" if show_kind.value == "photo" and idle else "arrow")
 
     def poll():
         try:
@@ -646,9 +1034,12 @@ def gui(address=None, self_test=False):
                 elif kind == "log":
                     say(val, ACCENT)
                 else:
+                    msg, colour, after = val
                     state["busy"] = False
-                    say(*val)
-                    if val[1] == BAD:
+                    if after:
+                        after()
+                    say(msg, colour)
+                    if colour == BAD:
                         set_progress(0)
                     refresh()
         except queue.Empty:
@@ -675,6 +1066,10 @@ def gui(address=None, self_test=False):
     if MAC:
         root.createcommand("tk::mac::Quit", close)
     pages.show("photo")
+    views.show("create")
+    tools.show("create")
+    plays.show("order")
+    enable_drop()
     how_changed()
     render()
     root.resizable(False, False)
@@ -686,8 +1081,11 @@ def gui(address=None, self_test=False):
             root.destroy()
 
         def check():
-            set_photo(normalize(demo_image()), "demo.png")
-            assert state["idx"] is not None, "photo did not render"
+            folder = tempfile.mkdtemp(prefix="slidetag-selftest-")
+            demo = os.path.join(folder, "demo photo.png")
+            demo_image().save(demo)
+            on_drop(type("Drop", (), {"data": "{" + demo + "}", "action": "copy"})())
+            assert state["img"] is not None and state["idx"] is not None, "dropped photo did not open"
             zoom.set(180)
             bright.set(15)
             state["pan"] = (30.0, -20.0)
@@ -695,17 +1093,43 @@ def gui(address=None, self_test=False):
             render()
             for style_name in ("atk", "none", "fs"):
                 style.pick(style_name)
-            content.pick("qr")
+            for name in ("text", "frame", "adjust"):
+                tab.pick(name)
+            photo_text.set("Self-test")
+            for f in ("polaroid", "circle", "border", "rounded"):
+                frame.pick(f)
+                render()
+                assert state["idx"] is not None, f"{f} frame did not render"
+            text_style.pick("outline")
+            show_kind.pick("qr")
             qr_text.set("https://example.org")
             render()
             assert state["idx"] is not None, "QR code did not render"
-            content.pick("nametag")
+            show_kind.pick("card")
+            card_title.set("To do")
+            card_text.insert("1.0", "- one\n[ ] two\n[x] three")
+            render()
+            assert state["idx"] is not None, "text card did not render"
+            show_kind.pick("nametag")
             tag_name.set("Sam Rivera")
             render()
             assert state["idx"] is not None, "name tag did not render"
             for way in ("album", "countdown", "calendar", "now"):
                 how.pick(way)
-            content.pick("photo")
+            view_switch.pick("album")
+            use_current()
+            assert 1 in state["staged"], "picture from Create was not added"
+            select_slot(3)
+            on_drop(type("Drop", (), {"data": f"{{{demo}}} {{{demo}}}"})())
+            assert {1, 3, 4} <= set(state["staged"]), "dropped photos were not added to the album"
+            unstage()
+            for mode in ("random", "slideshow", "order"):
+                play.pick(mode)
+            store.set(5, state["staged"][1][0])
+            select_slot(5)
+            assert b_delete.enabled, "saved position cannot be deleted"
+            view_switch.pick("create")
+            show_kind.pick("photo")
             root.update()
             shot = os.environ.get("SLIDETAG_SELFTEST_SHOT")      # used by CI to look at the window
             if shot:
@@ -724,6 +1148,8 @@ def gui(address=None, self_test=False):
                     print(f"screenshot skipped: {e!r}", file=sys.stderr)
             toggle_log()
             root.update()
+            if not state["dnd"] and not os.environ.get("SLIDETAG_ALLOW_NO_DND"):
+                raise AssertionError(f"drag and drop unavailable: {state.get('dnd_error')}")
             state["failure"] = ""
             root.destroy()
 
