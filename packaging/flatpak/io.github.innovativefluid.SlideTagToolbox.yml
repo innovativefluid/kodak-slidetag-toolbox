@@ -9,10 +9,7 @@ finish-args:
   - --socket=x11                       # Tk draws through X11 (XWayland on Wayland)
   - --share=ipc
   - --system-talk-name=org.bluez       # Bluetooth through the system's BlueZ service
-  - --filesystem=xdg-pictures:ro       # read-only places to pick photos from
-  - --filesystem=xdg-download:ro
-  - --filesystem=xdg-documents:ro
-  - --filesystem=xdg-desktop:ro
+  - --filesystem=home:ro                # read-only: open or drop photos from anywhere in your home folder
 modules:
   - name: slidetag-toolbox
     buildsystem: simple

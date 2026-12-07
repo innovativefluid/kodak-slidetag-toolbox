@@ -17,6 +17,7 @@
   <url type="bugtracker">https://github.com/innovativefluid/kodak-slidetag-toolbox/issues</url>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.5.1" date="2026-12-07"/>
     <release version="0.5.0" date="2026-12-07"/>
     <release version="0.4.0" date="2026-12-06"/>
   </releases>

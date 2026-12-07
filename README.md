@@ -74,8 +74,8 @@ Tests: `pip install pytest && pytest`. Release builds are made by the GitHub wor
 - Early version, tested on a real tag on Linux. If something fails, please open an issue with the text
   under **Details**.
 - Countdown and calendar are drawn by the tag itself over your picture, so the preview cannot show them.
-- On Linux the tag needs BlueZ. The Flatpak can only read your Pictures, Downloads, Documents and Desktop folders,
-  so photos dropped from elsewhere can't be opened there.
+- On Linux the tag needs BlueZ. The Flatpak can read (not change) your home folder; photos outside it, such as on
+  other drives, can't be opened there.
 - Unofficial. Not affiliated with Kodak or RETO. The protocol was worked out by
   [Fexiven/kodak-slidetag](https://github.com/Fexiven/kodak-slidetag).
 

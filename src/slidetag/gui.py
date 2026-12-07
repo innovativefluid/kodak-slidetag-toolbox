@@ -202,10 +202,13 @@ def _platform_setup():
             pass
 
 
+FLATPAK = os.path.exists("/.flatpak-info")
+
+
 def _dropped_paths(root, data):
-    """The file paths in a drop event's data (a Tcl list; some systems send file:// URIs)."""
+    """The file paths in a drop event's data (a Tcl list; some systems send file:// URIs) -> (files, unreadable)."""
     from urllib.parse import unquote, urlparse
-    out = []
+    out, missing = [], 0
     for item in root.tk.splitlist(data):
         if item.startswith("file:"):
             url = urlparse(item)
@@ -214,7 +217,9 @@ def _dropped_paths(root, data):
                 item = item[1:]
         if os.path.isfile(item):
             out.append(item)
-    return out
+        elif not os.path.isdir(item):
+            missing += 1
+    return out, missing
 
 
 def gui(address=None, self_test=False, store_dir=None):
@@ -933,11 +938,17 @@ def gui(address=None, self_test=False, store_dir=None):
 
     # ================= drag and drop =================
     def on_drop(event):
-        paths = [p for p in _dropped_paths(root, event.data) if not os.path.isdir(p)]
-        if not paths or state["busy"]:
-            if not paths:
+        paths, missing = _dropped_paths(root, event.data)
+        if state["busy"]:
+            return getattr(event, "action", "copy")
+        if not paths:
+            if missing and FLATPAK:
+                say("This version can only open photos inside your home folder. Copy them there first.", BAD)
+            else:
                 say("Nothing to open there. Drop picture files.", BAD)
             return getattr(event, "action", "copy")
+        if missing:
+            say(f"{missing} of the dropped files could not be opened.", BAD)
         if state["view"] == "album" or len(paths) > 1:
             add_photos(paths)
         else:
