@@ -8,7 +8,7 @@ from functools import lru_cache
 
 from PIL import Image, ImageDraw, ImageFont
 
-from .core import _PREVIEW_PALETTE, H, PALETTE, W
+from .core import _PREVIEW_PALETTE, H, PALETTE, W, dither, prepare
 
 BLACK, WHITE, YELLOW, RED, BLUE, GREEN = (rgb for _, rgb in PALETTE)
 COLOURS = {"red": RED, "blue": BLUE, "green": GREEN, "yellow": YELLOW, "black": BLACK}
@@ -23,7 +23,19 @@ MAX_TEXT = 300                  # longest text accepted for a QR code, caption o
 
 
 def _clean(text, limit=MAX_TEXT):
-    return " ".join(str(text).split())[:limit]
+    return " ".join(str(text)[:limit * 20].split())[:limit]
+
+
+def system_env():
+    """Environment for starting programs of the system. The packaged Linux app points LD_LIBRARY_PATH at its own
+    libraries; a browser or font tool must not load those."""
+    env = dict(os.environ)
+    if sys.platform.startswith("linux") and getattr(sys, "frozen", False):
+        original = env.pop("LD_LIBRARY_PATH_ORIG", None)
+        env.pop("LD_LIBRARY_PATH", None)
+        if original:
+            env["LD_LIBRARY_PATH"] = original
+    return env
 
 
 @lru_cache(maxsize=None)
@@ -41,7 +53,7 @@ def _font_file(bold):
         if shutil.which("fc-match"):
             try:
                 out = subprocess.run(["fc-match", "-f", "%{file}", "sans:bold" if bold else "sans"],
-                                     capture_output=True, text=True, timeout=5).stdout.strip()
+                                     capture_output=True, text=True, timeout=5, env=system_env()).stdout.strip()
                 if out:
                     candidates.append(out)
             except (OSError, subprocess.SubprocessError):
@@ -199,14 +211,23 @@ MAX_CARD = 800                  # characters of card text
 MAX_CARD_LINES = 24
 
 
-def _wrap_all(draw, text, font, width):
-    """Wrap text into as many lines as needed; words longer than a line are split."""
+def _wrap_all(draw, text, font, width, max_lines):
+    """Wrap text into at most max_lines lines (None if it needs more); words longer than a line are split."""
     lines, line = [], ""
     for word in text.split():
-        while draw.textlength(word, font=font) > width and len(word) > 1:
-            cut = len(word) - 1
-            while cut > 1 and draw.textlength(word[:cut], font=font) > width:
-                cut -= 1
+        if len(lines) > max_lines:
+            return None
+        # (a slice is enough to see that a word is too long; measuring 800 characters again and again is slow)
+        while len(word) > 1 and draw.textlength(word[:width], font=font) > width:
+            cut, too_long = 1, min(len(word), width)
+            while too_long - cut > 1:                  # longest beginning that fits, by halving
+                mid = (cut + too_long) // 2
+                if draw.textlength(word[:mid], font=font) > width:
+                    too_long = mid
+                else:
+                    cut = mid
+            if len(lines) > max_lines:
+                return None
             if line:
                 lines.append(line)
                 line = ""
@@ -218,7 +239,8 @@ def _wrap_all(draw, text, font, width):
         else:
             lines.append(line)
             line = word
-    return lines + [line] if line else lines or [""]
+    lines = lines + [line] if line else lines or [""]
+    return lines if len(lines) <= max_lines else None
 
 
 def _card_items(body):
@@ -268,11 +290,14 @@ def render_card(title="", body="", colour="blue"):
                 y += step // 2
                 continue
             pad = indent if kind != "text" else 0
-            lines = _wrap_all(d, text, font, right - left - pad)
+            lines = _wrap_all(d, text, font, right - left - pad, (bottom - top - y) // step)
+            if lines is None:                          # already too tall at this size
+                break
             laid.append((kind, lines, y, pad))
             y += step * len(lines) + round(step * 0.12)
-        if top + y <= bottom:
-            break
+        else:
+            if top + y <= bottom:
+                break
     else:
         raise ValueError("That is too much text for one card")
     for kind, lines, y, pad in laid:
@@ -385,7 +410,6 @@ def decorate_rgb(img, frame="none", colour="white", text="", position="bottom", 
 def photo_picture(img, fit="cover", rot=0, kind="fs", frame="none", colour="white", text="", position="bottom",
                   style="dark", fast=False, **edits):
     """Photo with edits, frame and text -> colour codes, or with fast=True an undithered RGB preview."""
-    from .core import dither, prepare
     x, y, w, h = photo_box(frame)
     full = place(prepare(img, fit, rot, size=(w, h), fast=fast, **edits), frame, colour)
     if fast:

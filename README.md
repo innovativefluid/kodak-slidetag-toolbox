@@ -28,8 +28,12 @@ Get the latest build from [Releases](https://github.com/innovativefluid/kodak-sl
 | macOS, Apple Silicon | `…-macos-arm64.dmg` |
 | Linux | `…-linux-x86_64.flatpak`, or `…-linux-x86_64.tar.gz` to run without installing |
 
-The builds are not code-signed: on Windows choose **More info → Run anyway**, on macOS right-click the
-app and choose **Open** the first time. Linux Flatpak: `flatpak install --user SlideTagToolbox-*.flatpak`.
+The builds are not code-signed, so the first start needs a confirmation: on Windows **More info → Run anyway**,
+on macOS **System Settings → Privacy & Security → Open Anyway** (after trying to open it once).
+Linux Flatpak: `flatpak install --user SlideTagToolbox-*.flatpak`.
+
+**Verify a download** (optional): `gh attestation verify FILE --repo innovativefluid/kodak-slidetag-toolbox`
+proves that the file was built from this repository by its public build workflow.
 
 ## Use
 
@@ -79,6 +83,7 @@ Needs Python 3.10+ with Tk.
 Tests: `pip install pytest && pytest`. Release builds are made by the GitHub workflow in
 `.github/workflows/build.yml` from the recipes in `packaging/`: set the version in
 `src/slidetag/__init__.py`, then run the workflow on `main` with **release** ticked (or push a `v…` tag).
+Dependencies are locked by checksum; `packaging/lock.sh` updates them.
 
 ## Notes
 
@@ -86,7 +91,10 @@ Tests: `pip install pytest && pytest`. Release builds are made by the GitHub wor
   at the bottom of the window.
 - Countdown and calendar are drawn by the tag itself over your picture, so the preview cannot show them.
 - On Linux the tag needs BlueZ. The Flatpak can read (not change) your home folder; photos outside it, such as on
-  other drives, can't be opened there.
+  other drives, can't be opened there. It has no network access and can't see `~/.ssh` or `~/.gnupg`.
+- **Privacy:** the app never goes online. Its two links open in your browser. It keeps a copy of the pictures on
+  your tag in your user folder. The Bluetooth link to the tag has no encryption or pairing (that is how the tag
+  works), so don't send it anything secret, such as a QR code with your Wi-Fi password, where strangers are in range.
 - Unofficial. Not affiliated with Kodak or RETO. The protocol was worked out by
   [Fexiven/kodak-slidetag](https://github.com/Fexiven/kodak-slidetag).
 

@@ -9,7 +9,7 @@
 | Linux | `…-linux-x86_64.tar.gz` | Unpack and run `SlideTagToolbox/slidetag-toolbox` |
 
 The programs are not code-signed. Windows SmartScreen shows "Windows protected your PC": choose **More info → Run anyway**.
-On macOS, right-click the app and choose **Open** the first time, and allow Bluetooth when asked.
-`SHA256SUMS.txt` lists the checksums of all files.
+On macOS, try to open the app once, then choose **Open Anyway** under **System Settings → Privacy & Security**, and allow Bluetooth when asked.
+`SHA256SUMS.txt` lists the checksums of all files. `gh attestation verify FILE --repo innovativefluid/kodak-slidetag-toolbox` proves where a file was built.
 
 Unofficial software, not affiliated with Kodak or RETO.

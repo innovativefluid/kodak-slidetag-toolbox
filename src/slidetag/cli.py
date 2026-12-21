@@ -8,7 +8,7 @@ from . import __version__
 from .album import AlbumStore
 from .content import (COLOURS, FRAME_COLOURS, FRAMES, TEXT_POSITIONS, TEXT_STYLES, photo_picture, render_card,
                       render_nametag, render_qr)
-from .core import SLOTS, Tag, dither, open_image, preview
+from .core import SLOTS, Tag, dither, open_image, preview, printable
 
 
 def pictures(a):
@@ -44,7 +44,7 @@ async def send(a, images):
     def progress(done, total):
         print(f"\r  page {done}/{total}", end="\n" if done == total else "", flush=True)
 
-    tag = Tag(address=a.address, progress=progress)
+    tag = Tag(log=lambda m: print(printable(m)), address=a.address, progress=progress)
     store = AlbumStore()
     await tag.connect()
     try:
@@ -56,7 +56,7 @@ async def send(a, images):
             await tag.delete_all()
             store.clear_all()
         for slot in a.delete or []:
-            await tag.delete(slot)
+            await tag.delete(slot, missing_ok=True)
             store.clear(slot)
         if images and a.countdown:
             await tag.countdown(images[0], a.countdown, a.style)
@@ -65,18 +65,11 @@ async def send(a, images):
         elif len(images) == 1 and not a.slot and not a.slideshow:
             await tag.show(images[0])
         elif images:
-            first = a.slot or 1
-            if first + len(images) - 1 > 12:
-                raise RuntimeError("The tag has 12 positions")
-            items = [(first + i, im) for i, im in enumerate(images)]
+            items = [((a.slot or 1) + i, im) for i, im in enumerate(images)]
             if a.slideshow:
-                await tag.slideshow(items, a.slideshow, a.wipe)
+                await tag.slideshow(items, a.slideshow, a.wipe, saved=store.set, wiped=store.clear_all)
             else:
-                await tag.album(items, a.wipe, a.random)
-            if a.wipe:
-                store.clear_all()
-            for slot, idx in items:
-                store.set(slot, idx)
+                await tag.album(items, a.wipe, a.random, saved=store.set, wiped=store.clear_all)
         print("Done")
     finally:
         await tag.disconnect()
@@ -113,6 +106,9 @@ def self_test(window=True):
 
 
 def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):        # a console that cannot show a character must not stop the app
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
     p = argparse.ArgumentParser(prog="slidetag", description="Send photos, QR codes and name tags to a KODAK SlideTag over Bluetooth.")
     p.add_argument("--version", action="version", version=f"slidetag {__version__}")
     p.add_argument("photos", nargs="*", help="one photo to show now, or several to save as an album")
@@ -165,6 +161,11 @@ def main(argv=None):
     has_picture = bool(a.photos or a.qr or a.nametag or a.card is not None or a.body)
     if (a.preview or a.countdown or a.calendar or a.slideshow) and not has_picture:
         p.error("--preview, --countdown, --calendar and --slideshow need a photo, --qr, --nametag or --card")
+    count = len(a.photos) + bool(a.qr) + bool(a.nametag) + (a.card is not None or bool(a.body))
+    if (a.slot or 1) + count - 1 > 12:
+        p.error("the tag has 12 positions, that is more pictures than fit")
+    if count > 1 and (a.countdown or a.calendar):
+        p.error("--countdown and --calendar take one picture")
     if not (has_picture or a.beep or a.clear or a.delete or a.delete_all):
         from .gui import gui
         return gui(a.address)
@@ -177,7 +178,7 @@ def main(argv=None):
     except KeyboardInterrupt:
         return 1
     except Exception as e:
-        print(f"Error: {e}", file=sys.stderr)
+        print(f"Error: {printable(e)}", file=sys.stderr)
         return 1
     return 0
 

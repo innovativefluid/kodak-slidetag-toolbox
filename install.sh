@@ -58,8 +58,15 @@ fi
 # ----- the app, in its own environment -----
 say "Installing SlideTag Toolbox into $PREFIX"
 mkdir -p "$PREFIX" "$BIN" "$DATA/applications" "$DATA/icons/hicolor/scalable/apps"
-"$PY" -m venv --system-site-packages "$PREFIX/venv"
-"$PREFIX/venv/bin/python" -m pip install --quiet --upgrade "$SRC"
+"$PY" -m venv --clear "$PREFIX/venv"
+VPY="$PREFIX/venv/bin/python"
+if "$VPY" -c 'import sys; sys.exit(sys.version_info < (3, 11))'; then
+    # exact versions with checksums, the same ones the releases are built from
+    "$VPY" -m pip install --quiet --require-hashes -r "$SRC/packaging/requirements-app.txt"
+    "$VPY" -m pip install --quiet --no-deps --no-build-isolation "$SRC"
+else
+    "$VPY" -m pip install --quiet "$SRC"
+fi
 "$PREFIX/venv/bin/slidetag" --self-test --no-window >/dev/null
 ln -sf "$PREFIX/venv/bin/slidetag" "$BIN/slidetag"
 

@@ -113,7 +113,7 @@ def test_card_items_and_limits():
 
 def test_album_store(tmp_path):
     store = AlbumStore(str(tmp_path))
-    pic = bytearray(range(6)) * 9600
+    pic = bytearray(core.VALID_CODES) * 9600
     store.set(4, pic)
     store.set(12, blank())
     again = AlbumStore(str(tmp_path))

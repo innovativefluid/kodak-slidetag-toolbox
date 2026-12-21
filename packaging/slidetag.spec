@@ -12,7 +12,8 @@ a = Analysis(
     [os.path.join(SPECPATH, "entry.py")],
     pathex=[os.path.join(root, "src")],
     hiddenimports=[f"bleak.backends.{backend}.client", f"bleak.backends.{backend}.scanner", "PIL._tkinter_finder"],
-    excludes=["numpy", "pytest", "PyQt5", "PyQt6", "PySide2", "PySide6", "IPython", "matplotlib"],
+    # The app has no network code, so OpenSSL stays out; the EPS reader would start Ghostscript.
+    excludes=["ssl", "_ssl", "_hashlib", "PIL.EpsImagePlugin", "gi", "unittest", "doctest", "pydoc", "pdb", "numpy", "pytest", "PyQt5", "PyQt6", "PySide2", "PySide6", "IPython", "matplotlib"],
     noarchive=False,
 )
 pyz = PYZ(a.pure)

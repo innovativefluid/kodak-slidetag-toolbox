@@ -10,6 +10,8 @@ finish-args:
   - --share=ipc
   - --system-talk-name=org.bluez       # Bluetooth through the system's BlueZ service
   - --filesystem=home:ro                # read-only: open or drop photos from anywhere in your home folder
+  - --nofilesystem=~/.ssh               # ... except where keys live
+  - --nofilesystem=~/.gnupg
 modules:
   - name: slidetag-toolbox
     buildsystem: simple

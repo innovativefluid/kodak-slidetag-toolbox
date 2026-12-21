@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=64"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,7 +7,8 @@ name = "slidetag-toolbox"
 dynamic = ["version"]
 description = "Send photos, QR codes and name tags to a KODAK SlideTag over Bluetooth - no phone app, no account"
 readme = "README.md"
-license = { file = "LICENSE" }
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = ["bleak>=0.22", "pillow>=10.1", "segno>=1.5", "tkinterdnd2>=0.4"]
 

@@ -6,3 +6,7 @@ rm -rf "$DATA/slidetag-toolbox"
 rm -f "$HOME/.local/bin/slidetag" "$DATA/applications/slidetag-toolbox.desktop" \
       "$DATA/icons/hicolor/scalable/apps/slidetag-toolbox.svg"
 echo "SlideTag Toolbox removed."
+ALBUM="${XDG_STATE_HOME:-$HOME/.local/state}/slidetag-toolbox"
+if [ -d "$ALBUM" ]; then
+    echo "Its copies of the pictures on your tag are still in $ALBUM. Delete that folder if you don't need them."
+fi

@@ -1,0 +1,4 @@
+# Release builds and CI: the app's packages plus the build and test tools.
+-r requirements-app.in
+pyinstaller==6.22.3
+pytest==9.2.0

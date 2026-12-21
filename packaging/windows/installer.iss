@@ -27,6 +27,10 @@ ArchitecturesInstallIn64BitMode=x64compatible
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
+[InstallDelete]
+; an update must not leave old libraries next to the new ones
+Type: filesandordirs; Name: "{app}\_internal"
+
 [Files]
 Source: "..\..\dist\SlideTagToolbox\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
 

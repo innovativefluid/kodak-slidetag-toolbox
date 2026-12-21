@@ -6,24 +6,28 @@ works on the selected one.
 """
 import asyncio
 import os
+import platform
 import queue
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import tkinter as tk
+import traceback
 import webbrowser
 from datetime import date, timedelta
 from tkinter import filedialog
 from tkinter import font as tkfont
+from urllib.parse import unquote, urlsplit
 
 from PIL import Image, ImageTk
 
 from . import __version__
 from .album import AlbumStore
 from .content import (COLOURS, FRAME_COLOURS, app_icon, demo_image, photo_box, photo_picture, render_card,
-                      render_nametag, render_qr)
-from .core import SLOTS, Tag, clamp_pan, dither, open_image, preview
+                      render_nametag, render_qr, system_env)
+from .core import SLOTS, Tag, clamp_pan, dither, open_image, preview, printable
 
 APP_NAME = "SlideTag Toolbox"
 MAC, WINDOWS = sys.platform == "darwin", sys.platform == "win32"
@@ -58,8 +62,9 @@ class Button(tk.Label):
         self.paint()
 
     def _set(self, **kw):
-        self.__dict__.update(kw)
-        self.paint()
+        if any(getattr(self, k) != v for k, v in kw.items()):       # repaint only when something changed
+            self.__dict__.update(kw)
+            self.paint()
 
     def _click(self, e):
         if self.enabled and 0 <= e.x <= self.winfo_width() and 0 <= e.y <= self.winfo_height():
@@ -167,6 +172,8 @@ class Slider(tk.Frame):
             self.on_change()
 
     def enable(self, on):
+        if self.enabled == bool(on):
+            return
         self.enabled = bool(on)
         self.track.config(cursor="hand2" if on else "arrow")
         self.readout.config(fg=TEXT if on else DIM)
@@ -196,22 +203,16 @@ def _round_pts(x0, y0, x1, y1, r):
             x0 + r, y1, x0, y1, x0, y1 - r, x0, y0 + r, x0, y0]
 
 
-def _rounded(canvas, x0, y0, x1, y1, r, **kw):
-    return canvas.create_polygon(_round_pts(x0, y0, x1, y1, r), smooth=True, **kw)
-
-
 def open_link(url):
-    """Open a web page in the default browser."""
-    if sys.platform.startswith("linux") and getattr(sys, "frozen", False):
-        # the packaged app changes LD_LIBRARY_PATH for itself; the browser must not inherit that
-        env = dict(os.environ)
-        if "LD_LIBRARY_PATH_ORIG" in env:
-            env["LD_LIBRARY_PATH"] = env["LD_LIBRARY_PATH_ORIG"]
-        else:
-            env.pop("LD_LIBRARY_PATH", None)
-        subprocess.Popen(["xdg-open", url], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    else:
-        webbrowser.open(url)
+    """Open a web page in the default browser. -> False if there is none"""
+    if not (sys.platform.startswith("linux") and getattr(sys, "frozen", False)):
+        return webbrowser.open(url)
+    try:
+        subprocess.Popen(["xdg-open", url], env=system_env(), start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+    except OSError:
+        return False
 
 
 def _platform_setup():
@@ -230,11 +231,21 @@ FLATPAK = os.path.exists("/.flatpak-info")
 
 def _dropped_paths(root, data):
     """The file paths in a drop event's data (a Tcl list; some systems send file:// URIs) -> (files, unreadable)."""
-    from urllib.parse import unquote, urlparse
+    try:
+        items = root.tk.splitlist(data)
+    except tk.TclError:
+        return [], 1
     out, missing = [], 0
-    for item in root.tk.splitlist(data):
+    for item in items:
         if item.startswith("file:"):
-            url = urlparse(item)
+            try:
+                url = urlsplit(item)
+            except ValueError:
+                missing += 1
+                continue
+            if url.netloc not in ("", "localhost", platform.node()):       # a file on some other computer
+                missing += 1
+                continue
             item = unquote(url.path)
             if WINDOWS and len(item) > 2 and item[0] == "/" and item[2] == ":":
                 item = item[1:]
@@ -243,6 +254,10 @@ def _dropped_paths(root, data):
         elif not os.path.isdir(item):
             missing += 1
     return out, missing
+
+
+def _name(path):
+    return printable(os.path.basename(path), 120)
 
 
 def gui(address=None, self_test=False, store_dir=None):
@@ -254,8 +269,9 @@ def gui(address=None, self_test=False, store_dir=None):
     events = queue.Queue()
     tag = Tag(log=lambda m: events.put(("log", m)), address=address,
               progress=lambda d, t: events.put(("prog", d / t)))
+    test_dir = tempfile.mkdtemp(prefix="slidetag-selftest-") if self_test else None
     if self_test and store_dir is None:
-        store_dir = tempfile.mkdtemp(prefix="slidetag-selftest-")
+        store_dir = os.path.join(test_dir, "album")
     store = AlbumStore(store_dir)
     # The editor always works on one picture: the loose one ("scratch", for Now / Countdown / Calendar) or, when
     # sending an album or slideshow, the one in the selected position of the plan. The plan holds up to 12 items:
@@ -263,19 +279,24 @@ def gui(address=None, self_test=False, store_dir=None):
     state = {"img": None, "name": "", "rot": 0, "pan": (0.0, 0.0), "idx": None, "busy": False, "photo": None,
              "log": False, "pending": None, "drag": None, "failure": None, "dnd": False, "bound": None,
              "scratch": {"editor": None, "idx": None, "placed": True}, "plan": {}, "selected": 1, "thumbs": {},
-             "restoring": False, "cell_drag": None, "shown": None, "relayout": None}
+             "restoring": False, "cell_drag": None, "shown": None, "relayout": None, "poll": None}
     for s in SLOTS:
         if store.get(s) is not None:
             state["plan"][s] = {"editor": None, "idx": store.get(s), "dirty": False, "name": ""}
 
     try:                                               # drag and drop needs the tkdnd mix-in on the root window
         from tkinterdnd2 import TkinterDnD
-
-        class Root(tk.Tk, TkinterDnD.DnDWrapper):
-            pass
+        extras = (TkinterDnD.DnDWrapper,)
     except Exception:
-        Root = tk.Tk
+        extras = ()
+
+    class Root(tk.Tk, *extras):
+        def readprofile(self, baseName, className):
+            """Tk would run ~/.slidetag-toolbox.py and similar files here. This app has no use for that."""
+
     root = Root(className="slidetag-toolbox")
+    if root.tk.call("info", "commands", "send"):       # X11: lets any other program run commands inside this one
+        root.tk.call("rename", "send", "")
     root.title(APP_NAME)
     root.configure(bg=BG)
     # 96 dpi is the design size. macOS draws in points and scales by itself, so only text needs help there.
@@ -482,7 +503,11 @@ def gui(address=None, self_test=False, store_dir=None):
     def show_picture(shown, fast=False):
         state["shown"] = (shown, fast)
         v = state["view"]
-        state["photo"] = ImageTk.PhotoImage(shown.resize((v, v), Image.BILINEAR if fast else Image.NEAREST))
+        big = shown.resize((v, v), Image.BILINEAR if fast else Image.NEAREST)
+        if state["photo"] and state["photo"].width() == v:
+            state["photo"].paste(big)
+        else:
+            state["photo"] = ImageTk.PhotoImage(big)
         mount.itemconfig(picture, image=state["photo"])
         mount.itemconfig(hint1, text="")
         mount.itemconfig(hint2, text="")
@@ -507,8 +532,8 @@ def gui(address=None, self_test=False, store_dir=None):
             state["pending"] = None
         try:
             kind, pic = compose(fast)
-        except ValueError as e:
-            kind, pic = None, ("Can't draw that", str(e))
+        except Exception as e:                         # (nearly always a ValueError with a friendly text)
+            kind, pic = None, ("Can't draw that", printable(e))
         if kind == "rgb":                              # cheap look while dragging; exact colours follow
             show_picture(pic, fast=True)
             state["pending"] = root.after(160, render)
@@ -594,8 +619,8 @@ def gui(address=None, self_test=False, store_dir=None):
         try:
             img = open_image(path)
         except Exception as e:
-            return say(f"Could not read {os.path.basename(path)}: {e}", BAD)
-        set_photo(img, os.path.basename(path))
+            return say(f"Could not read {_name(path)}: {e}", BAD)
+        set_photo(img, _name(path))
         say("Drag the picture to move it, scroll or use Zoom to crop.", MUTED)
 
     def open_photo(*_):
@@ -744,6 +769,8 @@ def gui(address=None, self_test=False, store_dir=None):
             later()
 
     card_text.bind("<<Modified>>", card_edited)
+    for key, act in (("Return", lambda: send()), ("o", lambda: open_photo())):     # not also a new line in the text
+        card_text.bind(f"<{mod}-{key}>", lambda e, act=act: (act(), "break")[1])
     heading(pg, "COLOUR")
     card_colour = Choice(pg, [(k.capitalize(), k) for k in COLOURS], lambda: render(), padx=0)
     card_colour.set("blue")
@@ -895,8 +922,11 @@ def gui(address=None, self_test=False, store_dir=None):
         c.delete("all")
         item = state["plan"].get(s)
         if has_picture(s):
-            state["thumbs"][s] = ImageTk.PhotoImage(preview(item["idx"]).resize((cell, cell), Image.LANCZOS))
-            c.create_image(0, 0, image=state["thumbs"][s], anchor="nw")
+            thumb = state["thumbs"].get(s)
+            if not thumb or thumb[0] is not item["idx"] or thumb[1] != cell:
+                photo = ImageTk.PhotoImage(preview(item["idx"]).resize((cell, cell), Image.LANCZOS))
+                thumb = state["thumbs"][s] = (item["idx"], cell, photo)
+            c.create_image(0, 0, image=thumb[2], anchor="nw")
         else:
             state["thumbs"].pop(s, None)
             if store.get(s) is not None and not wipe.selected:          # will be deleted from the tag
@@ -992,9 +1022,9 @@ def gui(address=None, self_test=False, store_dir=None):
             try:
                 img = open_image(path)
             except Exception as e:
-                say(f"Could not read {os.path.basename(path)}: {e}", BAD)
+                say(f"Could not read {_name(path)}: {e}", BAD)
                 continue
-            snap = dict(blank(), img=img, name=os.path.basename(path), fit=fit.value, style=style.value)
+            snap = dict(blank(), img=img, name=_name(path), fit=fit.value, style=style.value)
             s = free[len(placed)]
             state["plan"][s] = {"editor": snap, "idx": photo_picture(img, snap["fit"], 0, snap["style"]),
                                 "dirty": True, "name": snap["name"]}
@@ -1016,16 +1046,13 @@ def gui(address=None, self_test=False, store_dir=None):
             add_photos(list(root.tk.splitlist(paths)) if isinstance(paths, str) else list(paths))
 
     def plan_changes():
-        """-> (pictures to send [(slot, idx)], positions to delete on the tag)"""
+        """-> (positions to send, positions to delete on the tag)"""
         present = [s for s in SLOTS if has_picture(s)]
-        if not present:
-            return [], []
-        if wipe.selected:
-            return [(s, bytearray(state["plan"][s]["idx"])) for s in present], []
-        lowest = present[0]                             # always sent: it carries the mode and ends on screen
-        send = [(s, bytearray(state["plan"][s]["idx"])) for s in present if state["plan"][s]["dirty"] or s == lowest]
-        gone = [s for s in SLOTS if store.get(s) is not None and not has_picture(s)]
-        return send, gone
+        if not present or wipe.selected:
+            return present, []
+        # the lowest is always sent: it carries the mode and ends on screen
+        send = [s for s in present if state["plan"][s]["dirty"] or s == present[0]]
+        return send, [s for s in SLOTS if store.get(s) is not None and not has_picture(s)]
 
     def confirm(question):
         if self_test:
@@ -1048,37 +1075,47 @@ def gui(address=None, self_test=False, store_dir=None):
             render()
         run("Deleting all saved pictures", tag.delete_all, after=after)
 
+    # What is on the tag is recorded as it happens, so a connection lost half-way loses nothing: the rest stays
+    # marked as new and the next attempt carries on from there.
+    def on_saved(s, idx):
+        store.set(s, idx)
+        item = state["plan"].get(s)
+        if item and item["idx"] is not None and bytes(item["idx"]) == bytes(idx):      # not edited meanwhile
+            item["dirty"] = False
+        draw_cell(s)
+
+    def on_deleted(s):
+        store.clear(s)
+        draw_cell(s)
+
+    def on_wiped():
+        store.clear_all()
+        for item in state["plan"].values():
+            item["dirty"] = True
+        draw_grid()
+
     def send_set():
         flush()
-        items, gone = plan_changes()
-        if not items:
+        slots, gone = plan_changes()
+        if not slots:
             return
+        items = [(s, bytes(state["plan"][s]["idx"])) for s in slots]
         mode, wiping, random, n_days = how.value, wipe.selected, order.value == "random", days.value
+        report = dict(saved=lambda s, idx: events.put(("call", lambda: on_saved(s, idx))),
+                      wiped=lambda: events.put(("call", on_wiped)))
 
         async def make():
             for s in gone:
-                await tag.delete(s)
+                await tag.delete(s, missing_ok=True)
+                events.put(("call", lambda s=s: on_deleted(s)))
             if mode == "slideshow":
-                await tag.slideshow(items, n_days, wiping)
+                await tag.slideshow(items, n_days, wiping, **report)
             else:
-                await tag.album(items, wiping, random=random)
-
-        def after():
-            if wiping:
-                store.clear_all()
-            for s in gone:
-                store.clear(s)
-            for s, idx in items:
-                store.set(s, idx)
-            for item in state["plan"].values():
-                if item["idx"] is not None:
-                    item["dirty"] = False
-            draw_grid()
-            update_labels()
+                await tag.album(items, wiping, random=random, **report)
 
         n = len([s for s in SLOTS if has_picture(s)])
         what = f"slideshow of {n}" if mode == "slideshow" else f"album of {n}"
-        run(f"Sending {what}", make, after=after)
+        run(f"Sending {what}", make)
 
     # ================= sending =================
     def run(name, make, after=None):
@@ -1097,6 +1134,8 @@ def gui(address=None, self_test=False, store_dir=None):
             except Exception as e:
                 events.put(("done", (f"{name} failed. {e}", BAD, None)))
         asyncio.run_coroutine_threadsafe(job(), loop)
+        root.after_cancel(state["poll"])
+        poll()
 
     def send(*_):
         if state["busy"]:
@@ -1122,10 +1161,10 @@ def gui(address=None, self_test=False, store_dir=None):
     def send_label():
         way = how.value
         if way in SET_MODES:
-            items, gone = plan_changes()
-            changes = len([1 for s, _ in items if state["plan"][s]["dirty"]]) + len(gone)
+            slots, gone = plan_changes()
+            changes = len([s for s in slots if state["plan"][s]["dirty"]]) + len(gone)
             base_label = "Send slideshow" if way == "slideshow" else "Send album"
-            if not items:
+            if not slots:
                 return "Add pictures to send"
             return base_label + (f"  ·  {changes} change{'s' if changes != 1 else ''}" if changes else "")
         return {"now": "Show on tag", "countdown": "Start countdown", "calendar": "Show calendar"}[way]
@@ -1188,7 +1227,7 @@ def gui(address=None, self_test=False, store_dir=None):
         lab.pack(side=side_)
         lab.bind("<Enter>", lambda e: lab.config(fg=MUTED, font=link_font))
         lab.bind("<Leave>", lambda e: lab.config(fg=DIM, font=small))
-        lab.bind("<ButtonRelease-1>", lambda e: open_link(url))
+        lab.bind("<ButtonRelease-1>", lambda e: open_link(url) or say(f"No browser found. The address is {url}", BAD))
         return lab
 
     link("github.com/innovativefluid/kodak-slidetag-toolbox", REPO_URL, "left")
@@ -1204,6 +1243,7 @@ def gui(address=None, self_test=False, store_dir=None):
             logbox.pack_forget()
 
     def say(msg, colour):
+        msg = printable(msg, 500)
         status.config(text=msg)
         dot.itemconfig(lamp, fill=colour)
         logbox.config(state="normal")
@@ -1243,6 +1283,7 @@ def gui(address=None, self_test=False, store_dir=None):
         mount.config(cursor="fleur" if can_edit else "hand2" if show_kind.value == "photo" and idle else "arrow")
 
     def poll():
+        """Handle what the Bluetooth thread reports. Runs often only while something is being sent."""
         try:
             while True:
                 kind, val = events.get_nowait()
@@ -1250,18 +1291,30 @@ def gui(address=None, self_test=False, store_dir=None):
                     set_progress(val)
                 elif kind == "log":
                     say(val, ACCENT)
+                elif kind == "call":
+                    val()
                 else:
                     msg, colour, after = val
                     state["busy"] = False
                     if after:
                         after()
+                    update_labels()
                     say(msg, colour)
                     if colour == BAD:
                         set_progress(0)
                     refresh()
         except queue.Empty:
             pass
-        root.after(80, poll)
+        finally:                                       # whatever happens, keep listening
+            state["poll"] = root.after(80 if state["busy"] else 400, poll)
+
+    def crashed(kind, value, tb):
+        """An error nobody expected: show it instead of failing silently."""
+        if sys.stderr:
+            traceback.print_exception(kind, value, tb)
+        say(f"Something went wrong: {kind.__name__}: {value}", BAD)
+
+    root.report_callback_exception = crashed
 
     def close():
         try:
@@ -1344,7 +1397,7 @@ def gui(address=None, self_test=False, store_dir=None):
         h = min(natural[1] + max(0, left.winfo_reqheight() + grow - side_natural[1]), screen_h - round(90 * dpi))
         root.geometry(f"{max(w, natural[0])}x{max(h, natural[1])}")      # opens a little larger than it has to be
         root.bind("<Configure>", on_configure)
-    root.after(80, poll)
+    state["poll"] = root.after(80, poll)
 
     if self_test:
         def fail(_exc, value, _tb):
@@ -1352,8 +1405,7 @@ def gui(address=None, self_test=False, store_dir=None):
             root.destroy()
 
         def check():
-            folder = tempfile.mkdtemp(prefix="slidetag-selftest-")
-            demo = os.path.join(folder, "demo photo.png")
+            demo = os.path.join(test_dir, "demo photo.png")
             demo_image().save(demo)
             on_drop(type("Drop", (), {"data": "{" + demo + "}", "action": "copy"})())
             assert state["img"] is not None and state["idx"] is not None, "dropped photo did not open"
@@ -1407,8 +1459,16 @@ def gui(address=None, self_test=False, store_dir=None):
             move_selected(1)
             assert state["selected"] == 2, "move button failed"
             store.set(7, state["plan"][2]["idx"])
-            items, gone = plan_changes()
-            assert gone == [7] and [s for s, _ in items] == [1, 2, 3], f"wrong plan {[s for s, _ in items]} {gone}"
+            slots, gone = plan_changes()
+            assert gone == [7] and slots == [1, 2, 3], f"wrong plan {slots} {gone}"
+            # a send that breaks off after one picture: exactly that one counts as sent
+            on_deleted(7)
+            on_saved(3, bytes(state["plan"][3]["idx"]))
+            on_saved(2, bytes(57600))                   # position 2 was edited while its old picture was sent
+            slots, gone = plan_changes()
+            assert gone == [] and slots == [1, 2], f"wrong plan after a partial send {slots} {gone}"
+            on_wiped()
+            assert plan_changes()[0] == [1, 2, 3], "pictures deleted from the tag must be sent again"
             how.pick("slideshow")
             days.pick(7)
             bind_slot(5)
@@ -1449,6 +1509,8 @@ def gui(address=None, self_test=False, store_dir=None):
         root.after(300, check)
     root.mainloop()
     loop.call_soon_threadsafe(loop.stop)
+    if test_dir:
+        shutil.rmtree(test_dir, ignore_errors=True)
     if self_test and state["failure"]:
         print(f"self-test failed: {state['failure']}", file=sys.stderr)
     return 1 if self_test and state["failure"] else 0
