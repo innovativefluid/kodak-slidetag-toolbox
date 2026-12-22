@@ -335,9 +335,29 @@ class Rejected(RuntimeError):
     """The tag answered a command with "no"."""
 
 
+class OtherTag(RuntimeError):
+    """The remembered tag did not answer, but a different SlideTag is nearby."""
+
+    def __init__(self, address, name):
+        super().__init__(f"Your SlideTag did not answer. A different one ({name}) is nearby.")
+        self.address, self.name = address, name
+
+
+def _changes_address(dev):
+    """True for a device that keeps changing its Bluetooth address, which makes it pointless to remember."""
+    try:                                            # only BlueZ tells; "random" addresses starting with 11 are fixed
+        return dev.details["props"]["AddressType"] == "random" and int(dev.address[:2], 16) >> 6 != 3
+    except Exception:
+        return False
+
+
 class Tag:
-    def __init__(self, log=print, address=None, progress=None):
+    """address: use exactly this device. known: the user's own tag from an earlier connection; without it the
+    closest SlideTag is used. After connecting, device is (address, name), or None if that can't be remembered."""
+
+    def __init__(self, log=print, address=None, progress=None, known=None):
         self.log, self.address, self.progress = log, address, progress or (lambda done, total: None)
+        self.known, self.device = known, None
         self.client = self.w = self.n = None
         self.rx, self.waiters, self.chunk, self.with_resp = bytearray(), [], 20, False
 
@@ -354,14 +374,12 @@ class Tag:
         if self.address:
             dev = await BleakScanner.find_device_by_address(self.address, timeout=timeout)
         else:
-            def match(d, adv):
-                name = adv.local_name or d.name or ""
-                return (name.startswith("MS01") or SVC in adv.service_uuids
-                        or 0x5258 in adv.manufacturer_data or 0x5458 in adv.manufacturer_data)
-            dev = await BleakScanner.find_device_by_filter(match, timeout=timeout)
+            dev = await self._find(BleakScanner, timeout)
         if not dev:
             raise RuntimeError("No SlideTag found. Press its button and try again.")
-        self.log(f"Found {printable(dev.name or '?', 40)} ({dev.address}), connecting…")
+        name = printable(dev.name or "SlideTag", 40)
+        self.log(f"Found {name} ({dev.address}), connecting…")
+        self.device = None if _changes_address(dev) else (dev.address, name)
         client = self.client = BleakClient(dev, disconnected_callback=self._lost, timeout=20)
         try:
             await client.connect()
@@ -374,6 +392,35 @@ class Tag:
             await self.expect_ok("time sync", time_sync_order())
         except Exception as e:
             self.log(f"Clock sync: {e}")
+
+    async def _find(self, scanner, timeout):
+        """The known tag, or the closest one if none is known yet."""
+        seen = {}                                   # address -> (signal strength, device)
+
+        def looks_right(d, adv):
+            name = adv.local_name or d.name or ""
+            ok = (name.startswith("MS01") or SVC in adv.service_uuids
+                  or 0x5258 in adv.manufacturer_data or 0x5458 in adv.manufacturer_data)
+            if ok:
+                seen[d.address] = (adv.rssi if adv.rssi is not None else -999, d)
+            return ok
+
+        def is_known(d, adv):
+            return looks_right(d, adv) and bool(self.known) and d.address.upper() == self.known.upper()
+
+        dev = await scanner.find_device_by_filter(looks_right, timeout=timeout)
+        if not dev or (self.known and dev.address.upper() == self.known.upper()):
+            return dev
+        # Some other tag was first. Give the right one a chance, or look around for a closer one.
+        dev = await scanner.find_device_by_filter(is_known, timeout=8 if self.known else 1.5)
+        if dev:
+            return dev
+        closest = max(seen.values(), key=lambda v: v[0])[1]
+        if self.known:
+            raise OtherTag(closest.address, printable(closest.name or "SlideTag", 40))
+        if len(seen) > 1:
+            self.log(f"{len(seen)} SlideTags are nearby, using the closest")
+        return closest
 
     async def _set_up(self, client):
         svc = client.services.get_service(SVC)

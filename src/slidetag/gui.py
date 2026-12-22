@@ -24,10 +24,10 @@ from urllib.parse import unquote, urlsplit
 from PIL import Image, ImageTk
 
 from . import __version__
-from .album import AlbumStore
+from .album import AlbumStore, TagMemory
 from .content import (COLOURS, FRAME_COLOURS, app_icon, demo_image, photo_box, photo_picture, render_card,
                       render_nametag, render_qr, system_env)
-from .core import SLOTS, Tag, clamp_pan, dither, open_image, preview, printable
+from .core import SLOTS, OtherTag, Tag, clamp_pan, dither, open_image, preview, printable
 
 APP_NAME = "SlideTag Toolbox"
 MAC, WINDOWS = sys.platform == "darwin", sys.platform == "win32"
@@ -267,12 +267,12 @@ def gui(address=None, self_test=False, store_dir=None):
     loop = asyncio.new_event_loop()
     threading.Thread(target=loop.run_forever, daemon=True).start()
     events = queue.Queue()
-    tag = Tag(log=lambda m: events.put(("log", m)), address=address,
-              progress=lambda d, t: events.put(("prog", d / t)))
     test_dir = tempfile.mkdtemp(prefix="slidetag-selftest-") if self_test else None
     if self_test and store_dir is None:
         store_dir = os.path.join(test_dir, "album")
-    store = AlbumStore(store_dir)
+    store, memory = AlbumStore(store_dir), TagMemory(store_dir)
+    tag = Tag(log=lambda m: events.put(("log", m)), address=address,
+              progress=lambda d, t: events.put(("prog", d / t)), known=memory.address)
     # The editor always works on one picture: the loose one ("scratch", for Now / Countdown / Calendar) or, when
     # sending an album or slideshow, the one in the selected position of the plan. The plan holds up to 12 items:
     # {"editor": settings or None (only the pixels are known), "idx": colour codes or None, "dirty": not on the tag yet}
@@ -875,7 +875,14 @@ def gui(address=None, self_test=False, store_dir=None):
     # ----- send + tag tools -----
     b_send = Button(side, "Show on tag", lambda: send(), kind="primary", font=bold, pady=14)
     b_send.pack(fill="x", pady=(px(14), 0))
-    heading(tools, "TAG", pady=(16, 6))
+    r = tk.Frame(tools, bg=BG)
+    r.pack(fill="x", pady=(px(16), px(6)))
+    tk.Label(r, text="TAG", bg=BG, fg=MUTED, font=caps).pack(side="left")
+    b_forget = tk.Label(r, text="", bg=BG, fg=MUTED, font=small, cursor="hand2")
+    b_forget.pack(side="right")
+    b_forget.bind("<ButtonRelease-1>", lambda e: forget_tag())
+    tag_name_label = tk.Label(r, text="", bg=BG, fg=MUTED, font=small)
+    tag_name_label.pack(side="right")
     r = tk.Frame(tools, bg=BG)
     r.pack(fill="x")
     b_beep = Button(r, "Beep", lambda: run("Beep", tag.beep))
@@ -1094,6 +1101,29 @@ def gui(address=None, self_test=False, store_dir=None):
             item["dirty"] = True
         draw_grid()
 
+    # ----- the user's own tag -----
+    def show_tag():
+        tag_name_label.config(text=f"{memory.name}  ·  " if memory.address else "The first one you connect is remembered")
+        b_forget.config(text="Forget" if memory.address else "")
+
+    def on_connected(device):
+        if memory.is_new(device):                       # the album memory describes another tag
+            on_wiped()
+        memory.connected(device, own=not address)
+        tag.known = memory.address
+        show_tag()
+
+    def forget_tag(ask=True):
+        if state["busy"] or not memory.address:
+            return
+        if ask and not confirm(f"Forget {memory.name}? The next time, the closest SlideTag is used and remembered."):
+            return
+        memory.forget()
+        tag.known = ""
+        show_tag()
+        asyncio.run_coroutine_threadsafe(tag.disconnect(), loop).add_done_callback(lambda _: events.put(
+            ("call", lambda: say("Forgotten. Hold your tag close the next time you send something.", MUTED))))
+
     def send_set():
         flush()
         slots, gone = plan_changes()
@@ -1115,10 +1145,11 @@ def gui(address=None, self_test=False, store_dir=None):
 
         n = len([s for s in SLOTS if has_picture(s)])
         what = f"slideshow of {n}" if mode == "slideshow" else f"album of {n}"
-        run(f"Sending {what}", make)
+        run(f"Sending {what}", make, uses_plan=True)
 
     # ================= sending =================
-    def run(name, make, after=None):
+    def run(name, make, after=None, uses_plan=False):
+        """Connect and do something. uses_plan: make() sends only what is new compared to the album memory."""
         if state["busy"]:
             return
         state["busy"] = True
@@ -1129,13 +1160,27 @@ def gui(address=None, self_test=False, store_dir=None):
         async def job():
             try:
                 await tag.connect()
+                device = tag.device
+                if device:
+                    different = memory.is_new(device)
+                    events.put(("call", lambda: on_connected(device)))
+                    if different and uses_plan:
+                        raise RuntimeError("This is a different tag than before, so it needs all pictures. Send again.")
                 await make()
                 events.put(("done", (f"{name}: done", GOOD, after)))
+            except OtherTag as e:
+                events.put(("done", (f"{name} failed. {e}", BAD, lambda e=e: offer_other(e))))
             except Exception as e:
                 events.put(("done", (f"{name} failed. {e}", BAD, None)))
         asyncio.run_coroutine_threadsafe(job(), loop)
         root.after_cancel(state["poll"])
         poll()
+
+    def offer_other(e):
+        if confirm(f"Your tag {memory.name} did not answer, but a different one is nearby: {e.name} ({e.address}).\n\n"
+                   "Use that one from now on?"):
+            on_connected((e.address, e.name))
+            root.after_idle(lambda: say(f"Now using {e.name}. Press its button and send again.", MUTED))
 
     def send(*_):
         if state["busy"]:
@@ -1335,6 +1380,7 @@ def gui(address=None, self_test=False, store_dir=None):
     root.protocol("WM_DELETE_WINDOW", close)
     if MAC:
         root.createcommand("tk::mac::Quit", close)
+    show_tag()
     pages.show("photo")
     ways.show("now")
     set_opts.show("album")
@@ -1469,6 +1515,14 @@ def gui(address=None, self_test=False, store_dir=None):
             assert gone == [] and slots == [1, 2], f"wrong plan after a partial send {slots} {gone}"
             on_wiped()
             assert plan_changes()[0] == [1, 2, 3], "pictures deleted from the tag must be sent again"
+            on_connected(("AA:BB:CC:00:00:01", "MS01-ONE"))
+            on_saved(1, bytes(state["plan"][1]["idx"]))
+            on_connected(("AA:BB:CC:00:00:01", "MS01-ONE"))
+            assert plan_changes()[0] == [1, 2, 3] and store.get(1) is not None and tag.known, "own tag not kept"
+            on_connected(("AA:BB:CC:00:00:02", "MS01-TWO"))
+            assert store.get(1) is None and state["plan"][1]["dirty"], "a different tag needs all pictures"
+            forget_tag(ask=False)
+            assert not tag.known and not TagMemory(store_dir).address, "tag was not forgotten"
             how.pick("slideshow")
             days.pick(7)
             bind_slot(5)

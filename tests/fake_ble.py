@@ -45,14 +45,15 @@ class FakeTag:
         self.reply(op)
 
 
-def install(monkeypatch, tag):
-    """Make bleak find and connect to this simulated tag."""
+def install(monkeypatch, tag, nearby=None):
+    """Make bleak find and connect to this simulated tag. nearby: [(address, name, signal)] in the order they are seen."""
+    nearby = nearby or [("AA:BB:CC:DD:EE:FF", tag.name, -50)]
     import bleak
 
     class Client:
         def __init__(self, device, disconnected_callback=None, timeout=None):
             self.is_connected, self.lost, self.buffer, self.notify = False, disconnected_callback, b"", None
-            tag.client = self
+            tag.client, tag.address = self, device.address
             props = [(core.WRITE, ["write-without-response"]), (core.NOTIFY, ["notify"])] if tag.characteristics else []
             chars = [SimpleNamespace(uuid=u, properties=p, max_write_without_response_size=180) for u, p in props]
             service = SimpleNamespace(uuid=core.SVC, characteristics=chars)
@@ -87,9 +88,10 @@ def install(monkeypatch, tag):
     class Scanner:
         @staticmethod
         async def find_device_by_filter(match, timeout=None):
-            device = SimpleNamespace(name=tag.name, address="AA:BB:CC:DD:EE:FF")
-            advert = SimpleNamespace(local_name=tag.name, service_uuids=[], manufacturer_data={})
-            return device if match(device, advert) else None
+            for address, name, signal in nearby:
+                device = SimpleNamespace(name=name, address=address)
+                if match(device, SimpleNamespace(local_name=name, service_uuids=[], manufacturer_data={}, rssi=signal)):
+                    return device
 
     monkeypatch.setattr(bleak, "BleakClient", Client)
     monkeypatch.setattr(bleak, "BleakScanner", Scanner)

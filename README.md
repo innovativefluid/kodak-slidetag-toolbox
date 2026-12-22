@@ -43,6 +43,9 @@ proves that the file was built from this repository by its public build workflow
 3. **Send as**: now, album, slideshow, a countdown to a day, or with the calendar.
 4. Press the button on the tag to wake it, then send.
 
+The first time, the app picks the closest SlideTag and remembers it. After that it only talks to yours, and asks
+before switching to a different one. **Forget** (above the Beep button) or `slidetag --forget-tag` starts over.
+
 A text card turns lines starting with `- ` into bullets and `[ ]` / `[x]` into check boxes, so it also works as a to-do list.
 
 **Album and slideshow.** Choosing either shows the tag's 12 positions. The picture you were making goes into
@@ -70,6 +73,7 @@ Installed from source the command is `slidetag`; in the Windows build it is `sli
     slidetag a.jpg b.jpg c.jpg --slideshow 3       # slideshow, next picture every 3 days
     slidetag --delete 2,5                         # delete album positions
     slidetag photo.jpg --countdown 2027-06-30 --style 2
+    slidetag --forget-tag                         # remember a different tag next time
     slidetag --self-test                          # check the installation, no tag needed
     slidetag --help
 
@@ -92,8 +96,8 @@ Dependencies are locked by checksum; `packaging/lock.sh` updates them.
 - Countdown and calendar are drawn by the tag itself over your picture, so the preview cannot show them.
 - On Linux the tag needs BlueZ. The Flatpak can read (not change) your home folder; photos outside it, such as on
   other drives, can't be opened there. It has no network access and can't see `~/.ssh` or `~/.gnupg`.
-- **Privacy:** the app never goes online. Its two links open in your browser. It keeps a copy of the pictures on
-  your tag in your user folder. The Bluetooth link to the tag has no encryption or pairing (that is how the tag
+- **Privacy:** the app never goes online. Its two links open in your browser. It keeps your tag's Bluetooth address and a copy
+  of the pictures on it in your user folder. The Bluetooth link to the tag has no encryption or pairing (that is how the tag
   works), so don't send it anything secret, such as a QR code with your Wi-Fi password, where strangers are in range.
 - Unofficial. Not affiliated with Kodak or RETO. The protocol was worked out by
   [Fexiven/kodak-slidetag](https://github.com/Fexiven/kodak-slidetag).

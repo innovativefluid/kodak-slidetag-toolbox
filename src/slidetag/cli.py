@@ -5,10 +5,10 @@ import sys
 from datetime import date
 
 from . import __version__
-from .album import AlbumStore
+from .album import AlbumStore, TagMemory
 from .content import (COLOURS, FRAME_COLOURS, FRAMES, TEXT_POSITIONS, TEXT_STYLES, photo_picture, render_card,
                       render_nametag, render_qr)
-from .core import SLOTS, Tag, dither, open_image, preview, printable
+from .core import SLOTS, OtherTag, Tag, dither, open_image, preview, printable
 
 
 def pictures(a):
@@ -44,10 +44,17 @@ async def send(a, images):
     def progress(done, total):
         print(f"\r  page {done}/{total}", end="\n" if done == total else "", flush=True)
 
-    tag = Tag(log=lambda m: print(printable(m)), address=a.address, progress=progress)
-    store = AlbumStore()
-    await tag.connect()
+    store, memory = AlbumStore(), TagMemory()
+    tag = Tag(log=lambda m: print(printable(m)), address=a.address, progress=progress, known=memory.address)
     try:
+        await tag.connect()
+    except OtherTag as e:
+        raise RuntimeError(f"{e} To use that one from now on, run: slidetag --forget-tag") from None
+    try:
+        if tag.device:
+            if memory.is_new(tag.device):
+                store.clear_all()                  # those pictures are on another tag
+            memory.connected(tag.device, own=not a.address)
         if a.beep:
             await tag.beep()
         if a.clear:
@@ -145,7 +152,8 @@ def main(argv=None):
     g.add_argument("--frame", choices=FRAMES, default="none")
     g.add_argument("--frame-colour", choices=list(FRAME_COLOURS), default="white")
     g = p.add_argument_group("tag")
-    g.add_argument("--address", help="Bluetooth address of the tag (default: first MS01… found)")
+    g.add_argument("--address", help="use the tag with this Bluetooth address, just this once (default: your remembered tag)")
+    g.add_argument("--forget-tag", action="store_true", help="forget your tag; the closest one is remembered next time")
     g.add_argument("--beep", action="store_true", help="make the tag beep")
     g.add_argument("--clear", action="store_true", help="blank the screen")
     g.add_argument("--preview", metavar="OUT.png", help="only write what the first picture will look like, send nothing")
@@ -166,6 +174,11 @@ def main(argv=None):
         p.error("the tag has 12 positions, that is more pictures than fit")
     if count > 1 and (a.countdown or a.calendar):
         p.error("--countdown and --calendar take one picture")
+    if a.forget_tag:
+        TagMemory().forget()
+        print("Forgotten. The next connection remembers the closest SlideTag.")
+        if not (has_picture or a.beep or a.clear or a.delete or a.delete_all):
+            return 0
     if not (has_picture or a.beep or a.clear or a.delete or a.delete_all):
         from .gui import gui
         return gui(a.address)
